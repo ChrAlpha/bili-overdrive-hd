@@ -4,9 +4,9 @@
 
 A Tampermonkey userscript that unlocks **up to 1080P on Bilibili while logged out** (anonymous playback is otherwise capped at 480P). It uses Bilibili's own `try_look` preview endpoint to inject the 1080P streams into the player before it initialises.
 
-> 这是同作者 [Bili Overdrive 强制倍速](https://github.com/ChrAlpha/bili-overdrive)（倍速脚本）的姊妹脚本，各自独立安装、互不依赖。
+> 灵感来自 Greasyfork 上的 [Bilibili - 在未登录的情况下自动并无限试用最高画质](https://greasyfork.org/scripts/467511)（原脚本依赖播放器的「试用」机制，该入口已被 B 站移除而失效）。本脚本是改走官方 `try_look` 接口、重新实现的版本。
 >
-> Sibling of [Bili Overdrive](https://github.com/ChrAlpha/bili-overdrive) (the playback-speed script). Installs independently.
+> Inspired by the Greasyfork userscript [Bilibili - 在未登录的情况下自动并无限试用最高画质](https://greasyfork.org/scripts/467511), which relied on the player's now-removed "trial" mechanism and stopped working. This is a re-implementation built on the official `try_look` endpoint instead.
 
 ## 功能 Features
 
