@@ -1,0 +1,455 @@
+// ==UserScript==
+// @name         Bili Overdrive HD 解锁画质
+// @name:en      Bili Overdrive HD - Unlock Quality
+// @namespace    https://github.com/ChrAlpha/bili-overdrive-hd
+// @version      1.0.0
+// @description  未登录也能看 Bilibili 高画质（最高 1080P）。在文档加载早期改写播放信息，借官方 try_look 试看接口取到 1080P 流并喂给播放器，绕过未登录画质墙。自动锁最高、记忆偏好、原生菜单可手调。
+// @description:en  Watch Bilibili in high quality (up to 1080P) while logged out. Injects the official `try_look` preview streams into the player's playinfo at document-start so the player starts at 1080P. Auto-locks the highest quality, remembers your choice, native menu still works.
+// @author       ChrAlpha
+// @match        https://www.bilibili.com/video/*
+// @match        https://www.bilibili.com/bangumi/play/*
+// @match        https://www.bilibili.com/festival/*
+// @match        https://www.bilibili.com/list/*
+// @run-at       document-start
+// @noframes
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @license      MIT
+// @homepageURL  https://github.com/ChrAlpha/bili-overdrive-hd
+// ==/UserScript==
+
+/*
+ * How it works (and why it's built this way)
+ * ------------------------------------------
+ * Bilibili gates high quality for logged-out users at TWO layers:
+ *
+ *   1. Backend: a plain anonymous playurl request only returns up to 480P
+ *      (qn=32). BUT the official "试看/试用" parameter `try_look=1` makes the
+ *      same anonymous request return real 1080P (qn=80) DASH streams. This is
+ *      Bilibili's own preview path — verified reproducibly. (1080P+ / 60fps /
+ *      4K / HDR still require login + 大会员; those are a real backend wall.)
+ *
+ *   2. Frontend: the web player will NOT request or switch *up* to >480P while
+ *      logged out, and the old "试用最高画质" trial UI has been removed — so
+ *      there is no player-initiated high-qn request to intercept, and nothing
+ *      to "trial-hijack" anymore. `requestQuality(80)` simply no-ops.
+ *
+ * The robust way through both layers: the first playinfo is server-side
+ * rendered into the page as `window.__playinfo__`. At document-start we install
+ * a setter on it; when Bilibili assigns the (480P-capped) object, we do a
+ * synchronous `try_look=1` request, swap the 1080P DASH/qualities into that
+ * object *before the player ever reads it*, and set `quality` to our target.
+ * The player then *initialises* at 1080P — which sidesteps the "switch-up" gate
+ * entirely (it's the starting quality, not an up-switch).
+ *
+ * For in-place SPA navigation (playlist / 番剧 episode switch in the same tab),
+ * there is no fresh SSR `__playinfo__`; the player fetches playurl over the
+ * network. A `fetch` / `XHR` hook replaces those responses with our own
+ * `try_look` result. Our own requests go to the *unsigned* `/x/player/playurl`
+ * endpoint, which needs no WBI signature — so we never fight signing.
+ */
+
+(function () {
+  'use strict';
+
+  // Top frame only; the player lives in the main document. @noframes covers
+  // this too, but be defensive.
+  if (window.top !== window.self) return;
+
+  /* ------------------------------------------------------------------ *
+   * Config.                                                             *
+   * ------------------------------------------------------------------ */
+  const CONFIG = {
+    // Hard ceiling. try_look only unlocks up to 1080P (qn 80). 1080P+ (112),
+    // 1080P60 (116), 4K (120), HDR/Dolby need login + 大会员 — unreachable.
+    maxQn: 80,
+    storeNs: 'biliOverdriveHd',
+    toast: true, // brief "已解锁 1080P" hint when injection succeeds
+    debug: false,
+  };
+
+  // Quality codes, low -> high, that we ever target.
+  const QN_LADDER = [16, 32, 64, 80];
+
+  /* ------------------------------------------------------------------ *
+   * Logged-in users already get >=1080P natively — stand down so we     *
+   * never interfere with their account / 大会员 streams.                 *
+   * ------------------------------------------------------------------ */
+  if (/(^|;\s*)DedeUserID=/.test(document.cookie)) return;
+
+  // Patch the page's real objects, not the userscript sandbox's view.
+  const win = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+
+  // Single-instance guard: a sentinel on <html> is shared across sandbox
+  // realms and always writable, so double-installs (e.g. HD + another fork)
+  // can't both run.
+  try {
+    const root = document.documentElement;
+    if (root) {
+      if (root.hasAttribute('data-bili-overdrive-hd')) return;
+      root.setAttribute('data-bili-overdrive-hd', '1');
+    }
+  } catch (e) { /* ignore */ }
+
+  /* ------------------------------------------------------------------ *
+   * Storage — GM_setValue/GM_getValue with a localStorage fallback.     *
+   * (Same shape as the sibling speed script.)                           *
+   * ------------------------------------------------------------------ */
+  const store = {
+    get(key, def) {
+      try {
+        if (typeof GM_getValue === 'function') {
+          const v = GM_getValue(CONFIG.storeNs + '.' + key);
+          return v === undefined ? def : v;
+        }
+      } catch (e) { /* ignore */ }
+      try {
+        const raw = localStorage.getItem(CONFIG.storeNs + '.' + key);
+        return raw == null ? def : JSON.parse(raw);
+      } catch (e) { return def; }
+    },
+    set(key, val) {
+      try {
+        if (typeof GM_setValue === 'function') {
+          GM_setValue(CONFIG.storeNs + '.' + key, val);
+          return;
+        }
+      } catch (e) { /* ignore */ }
+      try {
+        localStorage.setItem(CONFIG.storeNs + '.' + key, JSON.stringify(val));
+      } catch (e) { /* ignore */ }
+    },
+  };
+
+  const log = (...a) => { if (CONFIG.debug) try { console.log('[BOD-HD]', ...a); } catch (e) {} };
+
+  // Preferred target quality: remembered choice, else the ceiling. Clamped to
+  // the codes we understand and never above maxQn.
+  function targetQn() {
+    let q = Number(store.get('qn', CONFIG.maxQn));
+    if (!QN_LADDER.includes(q)) q = CONFIG.maxQn;
+    return Math.min(q, CONFIG.maxQn);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Pure-ish helpers around the playurl API.                            *
+   * ------------------------------------------------------------------ */
+  const XHR = win.XMLHttpRequest || window.XMLHttpRequest;
+
+  const isBangumi = () => location.pathname.indexOf('/bangumi/play/') === 0;
+  const isUgcPlayurl = (u) => /\/x\/player\/(wbi\/)?playurl/.test(u);
+  const isPgcPlayurl = (u) => /\/pgc\/player\/web\/playurl/.test(u);
+
+  // Sentinel marking our *own* requests so the net hook doesn't re-intercept
+  // them (infinite-loop guard).
+  const OWN_FLAG = '_bohd';
+
+  // Pull the cid out of a DASH stream's media URL, e.g.
+  //   .../upgcxcode/99/91/137649199/137649199_da2-1-100023.m4s  -> 137649199
+  function cidFromDash(data) {
+    try {
+      const v = (data.dash && data.dash.video && data.dash.video[0]) || null;
+      const bu = v ? (v.baseUrl || v.base_url || (v.backupUrl && v.backupUrl[0]) || '') : '';
+      const m = bu.match(/upgcxcode\/\d+\/\d+\/(\d+)\//) || bu.match(/\/(\d{6,})[_/]/);
+      return m ? m[1] : null;
+    } catch (e) { return null; }
+  }
+
+  function bvidFromLocation() {
+    const m = location.pathname.match(/\/(BV[0-9A-Za-z]+)/) ||
+      (location.search.match(/[?&]bvid=(BV[0-9A-Za-z]+)/) || []);
+    return m ? (m[1] || m[0].split('=')[1]) : null;
+  }
+
+  function epidFromLocation() {
+    const m = location.pathname.match(/\/ep(\d+)/) || location.search.match(/[?&]ep_id=(\d+)/);
+    return m ? m[1] : null;
+  }
+
+  // Build an unsigned try_look playurl URL. The non-WBI / pgc endpoints accept
+  // anonymous requests with just a Referer + UA (the page provides both), so we
+  // never need to compute a WBI signature.
+  function buildHiUrl({ bvid, avid, cid, epid }, pgc, qn) {
+    const base = pgc
+      ? 'https://api.bilibili.com/pgc/player/web/playurl'
+      : 'https://api.bilibili.com/x/player/playurl';
+    const q = new URLSearchParams();
+    if (pgc) { if (epid) q.set('ep_id', epid); } else { if (bvid) q.set('bvid', bvid); }
+    if (!pgc && !bvid && avid) q.set('avid', avid);
+    if (cid) q.set('cid', cid);
+    q.set('qn', String(qn || CONFIG.maxQn));
+    q.set('fnval', '4048');
+    q.set('fnver', '0');
+    q.set('fourk', '1');
+    q.set('try_look', '1');
+    q.set(OWN_FLAG, '1');
+    return base + '?' + q.toString();
+  }
+
+  function parsePlayurlParams(url) {
+    let sp;
+    try { sp = new URL(url, location.href).searchParams; } catch (e) { return {}; }
+    return {
+      bvid: sp.get('bvid'),
+      avid: sp.get('avid') || sp.get('aid'),
+      cid: sp.get('cid'),
+      epid: sp.get('ep_id'),
+    };
+  }
+
+  function getData(json) { return json && (json.data || json.result); }
+
+  // Highest streamable id that we're allowed to start at: present in the DASH
+  // list, <= our target, and <= ceiling.
+  function pickStartQn(data, want) {
+    try {
+      const ids = (data.dash && data.dash.video) ? data.dash.video.map((v) => v.id) : [];
+      const cap = Math.min(want || CONFIG.maxQn, CONFIG.maxQn);
+      const ok = ids.filter((id) => id <= cap);
+      return ok.length ? Math.max.apply(null, ok) : (ids.length ? Math.max.apply(null, ids) : data.quality);
+    } catch (e) { return data.quality; }
+  }
+
+  // Does this hi-quality payload actually beat what we already have?
+  function hasHigher(hiData, origData) {
+    try {
+      const hi = (hiData.dash && hiData.dash.video) ? Math.max.apply(null, hiData.dash.video.map((v) => v.id)) : 0;
+      const cur = (origData && origData.dash && origData.dash.video) ? Math.max.apply(null, origData.dash.video.map((v) => v.id)) : 0;
+      return hi > cur;
+    } catch (e) { return false; }
+  }
+
+  // Swap the stream-bearing fields of `dst` with `hi`, and set the starting
+  // quality. Everything else in `dst` (session, resume info, …) is preserved.
+  function mergeHi(dst, hi, want) {
+    dst.dash = hi.dash;
+    dst.accept_quality = hi.accept_quality;
+    dst.accept_description = hi.accept_description;
+    if (hi.support_formats) dst.support_formats = hi.support_formats;
+    dst.quality = pickStartQn(hi, want);
+    return dst;
+  }
+
+  // Synchronous fetch — used inside the __playinfo__ setter so the 1080P data
+  // is ready *before* the player reads it (we must win that race). Anonymous;
+  // no credentials needed for try_look.
+  function syncGetJson(url) {
+    try {
+      const x = new XHR();
+      x.open('GET', url, false);
+      x.send(null);
+      if (x.status >= 200 && x.status < 300) return JSON.parse(x.responseText);
+    } catch (e) { log('syncGet failed', e); }
+    return null;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Layer 1 — inject 1080P into the SSR __playinfo__ at document-start.  *
+   * ------------------------------------------------------------------ */
+  function installPlayinfoHook() {
+    let real;
+    try {
+      Object.defineProperty(win, '__playinfo__', {
+        configurable: true,
+        get() { return real; },
+        set(v) {
+          try {
+            const d = getData(v);
+            if (d && d.dash) {
+              const pgc = isBangumi();
+              const cid = cidFromDash(d);
+              const want = targetQn();
+              const url = buildHiUrl({
+                bvid: bvidFromLocation(),
+                cid: cid,
+                epid: epidFromLocation(),
+              }, pgc, want);
+              const hi = cid ? getData(syncGetJson(url)) : null;
+              if (hi && hasHigher(hi, d)) {
+                mergeHi(d, hi, want);
+                log('injected SSR playinfo', d.quality, d.accept_quality);
+                scheduleToast(d.quality);
+              } else {
+                log('no higher stream available for SSR playinfo', { cid: cid, hi: !!hi });
+              }
+            }
+          } catch (e) { log('playinfo setter error', e); }
+          real = v;
+        },
+      });
+    } catch (e) { log('failed to hook __playinfo__', e); }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Layer 2 — replace playurl responses for in-place SPA navigation     *
+   * (playlist next / 番剧 episode switch in the same tab).              *
+   * ------------------------------------------------------------------ */
+
+  // Fetch our own try_look payload, shaped like a real API response, with the
+  // starting quality forced to our target. Returns a JSON string or null.
+  async function buildReplacementBody(origUrl, origFetch) {
+    const pgc = isPgcPlayurl(origUrl);
+    const want = targetQn();
+    const url = buildHiUrl(parsePlayurlParams(origUrl), pgc, want);
+    try {
+      const resp = await origFetch(url, { credentials: 'omit' });
+      const json = await resp.json();
+      const d = getData(json);
+      if (!d || !d.dash) return null;
+      d.quality = pickStartQn(d, want);
+      return JSON.stringify(json);
+    } catch (e) { log('replacement fetch failed', e); return null; }
+  }
+
+  function installFetchHook() {
+    const origFetch = win.fetch;
+    if (typeof origFetch !== 'function') return;
+    win.fetch = function (input, init) {
+      let url = '';
+      try { url = (typeof input === 'string') ? input : (input && input.url) || ''; } catch (e) {}
+      if (url && url.indexOf(OWN_FLAG + '=1') === -1 && (isUgcPlayurl(url) || isPgcPlayurl(url))) {
+        return buildReplacementBody(url, origFetch).then((body) => {
+          if (body == null) return origFetch(input, init);
+          log('replaced fetch playurl response');
+          return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } });
+        });
+      }
+      return origFetch(input, init);
+    };
+  }
+
+  // XHR shim: take over playurl requests, serve our own try_look body, and
+  // expose it through the standard responseText/response getters so the player
+  // reads our enriched data. Falls back to a normal request on any error.
+  function installXhrHook() {
+    const proto = (win.XMLHttpRequest && win.XMLHttpRequest.prototype) || null;
+    if (!proto || proto.__bohdPatched) return;
+    proto.__bohdPatched = true;
+    const origOpen = proto.open;
+    const origSend = proto.send;
+    const origFetch = win.fetch; // for our own replacement fetch
+
+    proto.open = function (method, url) {
+      try {
+        if (typeof url === 'string' && url.indexOf(OWN_FLAG + '=1') === -1 &&
+            (isUgcPlayurl(url) || isPgcPlayurl(url))) {
+          this.__bohdUrl = url;
+        } else {
+          this.__bohdUrl = null;
+        }
+      } catch (e) { this.__bohdUrl = null; }
+      return origOpen.apply(this, arguments);
+    };
+
+    proto.send = function (body) {
+      const self = this;
+      const target = self.__bohdUrl;
+      if (!target || typeof origFetch !== 'function') return origSend.apply(self, arguments);
+
+      buildReplacementBody(target, origFetch).then((text) => {
+        if (text == null) { origSend.call(self, body); return; }
+        try {
+          const def = (name, value) => Object.defineProperty(self, name, { configurable: true, get: () => value });
+          def('responseText', text);
+          def('response', (self.responseType === 'json') ? JSON.parse(text) : text);
+          def('status', 200);
+          def('statusText', 'OK');
+          def('readyState', 4);
+          def('responseURL', target);
+          log('replaced XHR playurl response');
+          const fire = (type) => { try { self.dispatchEvent(new Event(type)); } catch (e) {} };
+          if (typeof self.onreadystatechange === 'function') { try { self.onreadystatechange(new Event('readystatechange')); } catch (e) {} }
+          fire('readystatechange');
+          fire('load');
+          fire('loadend');
+        } catch (e) { log('XHR shim failed, falling back', e); origSend.call(self, body); }
+      }, () => origSend.call(self, body));
+    };
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Remember the user's manual quality choice via the native menu.       *
+   * Down-switches apply immediately; raising back up is gated by the     *
+   * player while logged out, so it takes effect on the next page load.   *
+   * ------------------------------------------------------------------ */
+  function qnFromLabel(text) {
+    if (/1080P\s*(高码率|杜比|HDR)/.test(text)) return 112; // > our ceiling; ignore below
+    if (/1080P/.test(text)) return 80;
+    if (/720P/.test(text)) return 64;
+    if (/480P/.test(text)) return 32;
+    if (/360P/.test(text)) return 16;
+    return null; // 自动 / unknown -> leave memory alone
+  }
+
+  function installQualityMemory() {
+    document.addEventListener('click', (e) => {
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+      let item = null;
+      for (const el of path) {
+        if (el && el.classList && el.classList.contains('bpx-player-ctrl-quality-menu-item')) { item = el; break; }
+      }
+      if (!item) return;
+      const qn = qnFromLabel((item.textContent || '').trim());
+      if (qn == null) return;            // 自动: don't pin a number
+      if (qn > CONFIG.maxQn) return;     // 大会员-only: unreachable, ignore
+      store.set('qn', qn);
+      log('remembered manual quality', qn);
+      // Apply immediately when possible (down-switch). Up-switches are blocked
+      // by the player; they'll apply on the next load.
+      try {
+        const p = win.player;
+        if (p && typeof p.requestQuality === 'function') p.requestQuality(qn);
+      } catch (err) { /* ignore */ }
+    }, true);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Toast — a tiny "已解锁 1080P" confirmation (Shadow DOM, isolated).   *
+   * ------------------------------------------------------------------ */
+  let toastPending = 0;
+  function scheduleToast(qn) {
+    if (!CONFIG.toast) return;
+    toastPending = qn;
+  }
+  const QN_LABEL = { 16: '360P', 32: '480P', 64: '720P', 80: '1080P', 112: '1080P+', 116: '1080P60', 120: '4K' };
+  function flushToast() {
+    if (!toastPending) return;
+    const qn = toastPending; toastPending = 0;
+    try {
+      const host = document.createElement('div');
+      host.style.cssText = 'all:initial;position:fixed;left:50%;top:12%;transform:translateX(-50%);z-index:2147483647;pointer-events:none;';
+      const sh = host.attachShadow({ mode: 'open' });
+      sh.innerHTML =
+        '<div style="padding:8px 18px;border-radius:10px;background:rgba(0,0,0,.78);color:#fff;' +
+        'font:700 16px/1.4 -apple-system,\'Segoe UI\',\'Microsoft YaHei\',sans-serif;letter-spacing:1px;' +
+        'opacity:0;transition:opacity .2s;">已解锁 ' + (QN_LABEL[qn] || (qn + 'P')) + '</div>';
+      (document.body || document.documentElement).appendChild(host);
+      const box = sh.firstChild;
+      requestAnimationFrame(() => { box.style.opacity = '1'; });
+      setTimeout(() => { box.style.opacity = '0'; setTimeout(() => host.remove(), 300); }, 1600);
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Bootstrap.                                                          *
+   * ------------------------------------------------------------------ */
+  // Network layer first, at document-start, before any page script runs.
+  installPlayinfoHook();
+  installFetchHook();
+  installXhrHook();
+
+  // UI wiring needs the DOM.
+  function ready() {
+    installQualityMemory();
+    flushToast();
+    // The toast may be scheduled by an SSR injection that ran before <body>
+    // existed; poll briefly to surface it once the page is alive.
+    let n = 0;
+    const t = setInterval(() => { flushToast(); if (++n > 20) clearInterval(t); }, 500);
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', ready, { once: true });
+  } else {
+    ready();
+  }
+})();
