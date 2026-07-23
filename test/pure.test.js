@@ -3,7 +3,12 @@
 // Unit tests for the pure, browser-independent helpers in the userscript.
 // The script exports them via a Node-only hook, so we can require it directly.
 const assert = require('assert');
-const { qnTier, buildResumeUrl, qnFromLabel } = require('../bili-overdrive-hd.user.js');
+const {
+  qnTier,
+  buildResumeUrl,
+  qnFromLabel,
+  disableAudioOnlyConfig,
+} = require('../bili-overdrive-hd.user.js');
 
 let passed = 0;
 function check(name, fn) {
@@ -67,6 +72,39 @@ check('qnFromLabel: maps native labels', () => {
 check('qnFromLabel: 自动/unknown -> null', () => {
   assert.strictEqual(qnFromLabel('自动'), null);
   assert.strictEqual(qnFromLabel(''), null);
+});
+
+// ---- disableAudioOnlyConfig: preserve player KV while disabling video teardown ----
+check('disableAudioOnlyConfig: creates the minimal config from empty storage', () => {
+  assert.deepStrictEqual(JSON.parse(disableAudioOnlyConfig(null)), {
+    dash_config: { audio_only_config: { enabled: false } },
+  });
+});
+check('disableAudioOnlyConfig: preserves unrelated and nested player settings', () => {
+  const raw = JSON.stringify({
+    untouched: { value: 1 },
+    dash_config: {
+      abr: { enabled: true },
+      audio_only_config: { enabled: true, default_time: 45, custom: 'keep' },
+    },
+  });
+  assert.deepStrictEqual(JSON.parse(disableAudioOnlyConfig(raw)), {
+    untouched: { value: 1 },
+    dash_config: {
+      abr: { enabled: true },
+      audio_only_config: { enabled: false, default_time: 45, custom: 'keep' },
+    },
+  });
+});
+check('disableAudioOnlyConfig: is idempotent', () => {
+  const once = disableAudioOnlyConfig('{}');
+  assert.strictEqual(disableAudioOnlyConfig(once), once);
+});
+check('disableAudioOnlyConfig: refuses malformed or incompatible storage', () => {
+  assert.strictEqual(disableAudioOnlyConfig('{broken'), null);
+  assert.strictEqual(disableAudioOnlyConfig('[]'), null);
+  assert.strictEqual(disableAudioOnlyConfig('{"dash_config":[]}'), null);
+  assert.strictEqual(disableAudioOnlyConfig('{"dash_config":{"audio_only_config":[]}}'), null);
 });
 
 console.log('\n' + passed + ' checks passed');

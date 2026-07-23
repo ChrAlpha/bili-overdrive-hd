@@ -2,7 +2,7 @@
 // @name         Bili Overdrive HD 解锁画质
 // @name:en      Bili Overdrive HD - Unlock Quality
 // @namespace    https://github.com/ChrAlpha/bili-overdrive-hd
-// @version      1.1.0
+// @version      1.1.1
 // @description  未登录也能看 Bilibili 高画质（最高 1080P）。在文档加载早期改写播放信息，借官方 try_look 试看接口取到 1080P 流并喂给播放器，绕过未登录画质墙。原生画质菜单可真正手选任意分辨率（480P/360P 即时切，720P/1080P 无感刷新原位续播）。自动锁最高、记忆偏好。
 // @description:en  Watch Bilibili in high quality (up to 1080P) while logged out. Injects the official `try_look` preview streams into the player's playinfo at document-start. The native quality menu now really switches to any resolution (480P/360P instantly, 720P/1080P via a seamless reload that resumes in place). Auto-locks the highest quality and remembers your choice.
 // @author       ChrAlpha
@@ -95,11 +95,33 @@
     return null; // 自动 / unknown -> leave memory alone
   }
 
+  // Merge the narrow player setting that prevents background tabs from
+  // discarding the video buffer and rebuilding it at the anonymous qn.
+  function disableAudioOnlyConfig(raw) {
+    const isObject = (value) => value && typeof value === 'object' && !Array.isArray(value);
+    let root = {};
+    if (raw != null && raw !== '') {
+      try { root = JSON.parse(raw); } catch (e) { return null; }
+      if (!isObject(root)) return null;
+    }
+    const dash = root.dash_config == null ? {} : root.dash_config;
+    if (!isObject(dash)) return null;
+    const audioOnly = dash.audio_only_config == null ? {} : dash.audio_only_config;
+    if (!isObject(audioOnly)) return null;
+    return JSON.stringify({
+      ...root,
+      dash_config: {
+        ...dash,
+        audio_only_config: { ...audioOnly, enabled: false },
+      },
+    });
+  }
+
   // Node-only test hook: export the pure helpers and stop before any browser
   // code. This branch never runs in a browser or userscript sandbox.
   if (typeof process !== 'undefined' && process.versions && process.versions.node &&
       typeof module !== 'undefined' && module.exports) {
-    module.exports = { qnTier, buildResumeUrl, qnFromLabel };
+    module.exports = { qnTier, buildResumeUrl, qnFromLabel, disableAudioOnlyConfig };
     return;
   }
 
@@ -130,6 +152,18 @@
 
   // Patch the page's real objects, not the userscript sandbox's view.
   const win = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+
+  // Bilibili normally removes the video buffer after a hidden-tab timeout and
+  // rebuilds it at the anonymous qn when the tab returns. Disable that one
+  // built-in optimization before the player reads its KV config. This is a
+  // single initialization policy, not a visibility watcher or quality retry.
+  try {
+    const key = 'bilibili_player_kv_config';
+    const storage = win.localStorage;
+    const raw = storage.getItem(key);
+    const next = disableAudioOnlyConfig(raw);
+    if (next != null && next !== raw) storage.setItem(key, next);
+  } catch (e) { /* keep the normal player path if storage is unavailable */ }
 
   // Single-instance guard: a sentinel on <html> is shared across sandbox
   // realms and always writable, so double-installs (e.g. HD + another fork)
