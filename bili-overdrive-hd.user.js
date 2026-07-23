@@ -2,9 +2,9 @@
 // @name         Bili Overdrive HD 解锁画质
 // @name:en      Bili Overdrive HD - Unlock Quality
 // @namespace    https://github.com/ChrAlpha/bili-overdrive-hd
-// @version      1.1.2
-// @description  未登录也能看 Bilibili 高画质（最高 1080P）。在文档加载早期改写播放信息，借官方 try_look 试看接口取到 1080P 流并喂给播放器，绕过未登录画质墙。原生画质菜单可真正手选任意分辨率（480P/360P 即时切，720P/1080P 无感刷新原位续播）。自动锁最高、记忆偏好。
-// @description:en  Watch Bilibili in high quality (up to 1080P) while logged out. Injects the official `try_look` preview streams into the player's playinfo at document-start. The native quality menu now really switches to any resolution (480P/360P instantly, 720P/1080P via a seamless reload that resumes in place). Auto-locks the highest quality and remembers your choice.
+// @version      1.2.0
+// @description  未登录也能看 Bilibili 高画质（最高 1080P）。在文档加载早期改写播放信息，借官方 try_look 试看接口取到 1080P 流并喂给播放器，绕过未登录画质墙。原生画质菜单可真正无刷新切换任意可用分辨率，并在播放器不支持时保进度回退。自动锁最高、记忆偏好。
+// @description:en  Watch Bilibili in high quality (up to 1080P) while logged out. Injects the official `try_look` preview streams into the player's playinfo at document-start. The native quality menu switches in place across every available representation, with a resume-preserving fallback when the live player cannot. Auto-locks the highest quality and remembers your choice.
 // @author       ChrAlpha
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -47,14 +47,14 @@
  * `try_look` result. Our own requests go to the *unsigned* `/x/player/playurl`
  * endpoint, which needs no WBI signature — so we never fight signing.
  *
- * Manual quality selection: a logged-out player only lets `requestQuality()`
- * reach 480P (qn 32); 720P/1080P up-switches are gated client-side and can't be
- * forced (the gate lives in closure-encapsulated stores, and even `reload()`
- * re-applies it). The one reliable lever for those is the document-start init
- * above — the initial quality is taken as-is, before the gate exists. So the
- * native menu is wired to match: 480P/360P switch in place via requestQuality;
- * 720P/1080P pin the choice and reload the page with `?t=<pos>`, so init starts
- * at that qn and playback resumes where it left off.
+ * Manual quality selection: the public `requestQuality()` gate still stops
+ * logged-out up-switches above 480P. The DASH kernel behind that facade already
+ * has every representation injected above, though, and exposes the same
+ * `setQualityFor()` primitive used by the native seamless path. We feature-test
+ * that live manifest and switch video/audio representations in place. If the
+ * live manifest does not contain the target, playback is left untouched. The
+ * proven document-start reload path remains a fallback for incompatible or
+ * failed kernel APIs.
  */
 
 (function () {
@@ -65,15 +65,41 @@
    * ------------------------------------------------------------------ */
   const QN_LABEL = { 16: '360P', 32: '480P', 64: '720P', 80: '1080P', 112: '1080P 高码率', 116: '1080P60', 120: '4K' };
 
-  // Which switching path a target qn needs, given our ceiling:
-  //   instant — player.requestQuality works while logged out (<=480P / qn 32)
-  //   reload  — only reachable by re-initialising at document-start (720P/1080P)
+  // Which fallback a target qn has, given our ceiling:
+  //   instant — DASH first, public requestQuality remains available (<=480P)
+  //   dash    — switch the already-injected DASH representation in place
   //   blocked — above the ceiling try_look can reach (1080P+ / 4K / HDR / 杜比)
   function qnTier(qn, maxQn) {
     const n = Number(qn);
     if (!Number.isFinite(n) || n <= 32) return 'instant';
-    if (n <= maxQn) return 'reload';
+    if (n <= maxQn) return 'dash';
     return 'blocked';
+  }
+
+  function buildDashSwitchPlan(videoEntries, audioEntries, currentQn, targetQn) {
+    const current = Number(currentQn);
+    const target = Number(targetQn);
+    if (!Number.isFinite(current) || !Number.isFinite(target) || !Array.isArray(videoEntries)) return null;
+    const videoIds = videoEntries.map((entry) => Number(entry && entry.id)).filter(Number.isFinite);
+    if (!videoIds.includes(current) || !videoIds.includes(target)) return null;
+    const wantedAudio = target <= 32 ? 30216 : (target < 80 ? 30232 : 30280);
+    const audioIds = Array.isArray(audioEntries)
+      ? audioEntries.map((entry) => Number(entry && entry.id)).filter(Number.isFinite)
+      : [];
+    return {
+      videoQn: target,
+      audioQn: audioIds.includes(wantedAudio) ? wantedAudio : null,
+    };
+  }
+
+  function dashSwitchErrorStatus(errorCode, currentQn, targetQn) {
+    const code = Number(errorCode);
+    if (code === 20004) {
+      return Number(currentQn) === Number(targetQn) ? 'switched' : 'busy';
+    }
+    if (code === 20003 || code === 20006 || code === 20008) return 'busy';
+    if (code === 20005) return 'timeout';
+    return 'failed';
   }
 
   // Same-page URL with the playback position pinned via Bilibili's ?t= param,
@@ -175,6 +201,8 @@
       disableAudioOnlyConfig,
       installAudioOnlyReadPolicy,
       isHighPlaybackActive,
+      buildDashSwitchPlan,
+      dashSwitchErrorStatus,
     };
     return;
   }
@@ -275,6 +303,7 @@
   } catch (e) { /* keep the normal player path if storage is unavailable */ }
 
   let injectedHighQn = 0;
+  let replacementRequestGeneration = 0;
   function setInjectedHighQn(qn) {
     const n = Number(qn);
     injectedHighQn = Number.isFinite(n) && n > 32 ? n : 0;
@@ -413,7 +442,7 @@
                 bvid: bvidFromLocation(),
                 cid: cid,
                 epid: epidFromLocation(),
-              }, pgc, want);
+              }, pgc, CONFIG.maxQn);
               const hi = cid ? getData(syncGetJson(url)) : null;
               if (hi && hasHigher(hi, d)) {
                 mergeHi(d, hi, want);
@@ -439,17 +468,18 @@
   // Fetch our own try_look payload, shaped like a real API response, with the
   // starting quality forced to our target. Returns a JSON string or null.
   async function buildReplacementBody(origUrl, origFetch) {
+    const generation = ++replacementRequestGeneration;
     setInjectedHighQn(0);
     const pgc = isPgcPlayurl(origUrl);
     const want = targetQn();
-    const url = buildHiUrl(parsePlayurlParams(origUrl), pgc, want);
+    const url = buildHiUrl(parsePlayurlParams(origUrl), pgc, CONFIG.maxQn);
     try {
       const resp = await origFetch(url, { credentials: 'omit' });
       const json = await resp.json();
       const d = getData(json);
       if (!d || !d.dash) return null;
       d.quality = pickStartQn(d, want);
-      setInjectedHighQn(d.quality);
+      if (generation === replacementRequestGeneration) setInjectedHighQn(d.quality);
       return JSON.stringify(json);
     } catch (e) { log('replacement fetch failed', e); return null; }
   }
@@ -523,13 +553,19 @@
   /* ------------------------------------------------------------------ *
    * Quality selection — make the native menu really switch for logged-  *
    * out users.                                                          *
-   *   • <=480P (qn 32/16): player.requestQuality switches in place.     *
-   *   • 720P/1080P (64/80): the player forbids logged-out up-switches   *
-   *     mid-session, so we pin the choice and reload with ?t=<pos> —    *
-   *     document-start then initialises at that qn and resumes.         *
+   *   • Every available qn: switch the live DASH video/audio tracks.     *
+   *   • <=480P keeps requestQuality as a legacy-player fallback.         *
+   *   • A missing target keeps playing; incompatible cores may reload.  *
    *   • 1080P+ (112) and up: genuinely 大会员-only; not reachable.       *
    * ------------------------------------------------------------------ */
   const RESUME_NS = CONFIG.storeNs + '.resume';
+  const DASH_SWITCH_TIMEOUT_MS = 25000;
+  let qualitySwitchInFlight = null;
+  let audioSwitchInFlight = null;
+
+  function qualitySwitchBusy() {
+    return !!(qualitySwitchInFlight || audioSwitchInFlight);
+  }
 
   // qn a menu <li> targets: prefer the stable data-value, fall back to label.
   function qnFromItem(item) {
@@ -597,23 +633,271 @@
     });
   }
 
-  function switchQuality(qn) {
-    const tier = qnTier(qn, CONFIG.maxQn);
-    if (tier === 'instant') {
-      store.set('qn', qn);
-      try {
-        const p = win.player;
-        if (p && typeof p.requestQuality === 'function') p.requestQuality(qn);
-      } catch (e) { /* ignore */ }
-      return;
-    }
-    // tier === 'reload' — pin the choice + reload with the position preserved.
-    store.set('qn', qn);
+  function coreQualityQn(core, type) {
+    const index = core.getQualityFor(type);
+    return Number(core.getQualityNumberFromQualityIndex(index, type));
+  }
+
+  function reloadForQuality(qn) {
     const pb = readPlayback();
     saveResume(pb.t, pb.paused);
-    showToast('正在切到 ' + (QN_LABEL[qn] || (qn + 'P')) + '…');
+    showToast('当前播放器需重新载入，正在切到 ' + (QN_LABEL[qn] || (qn + 'P')) + '…');
     try { location.href = buildResumeUrl(location.href, pb.t); }
     catch (e) { location.reload(); }
+  }
+
+  async function switchDashQuality(qn) {
+    if (audioSwitchInFlight) return { status: 'busy' };
+    let player;
+    let core;
+    let video;
+    try {
+      player = win.player;
+      core = player && typeof player.__core === 'function' ? player.__core() : null;
+      video = player && typeof player.mediaElement === 'function' ? player.mediaElement() : null;
+      if (!core || !video ||
+          typeof core.getQualityList !== 'function' ||
+          typeof core.getQualityFor !== 'function' ||
+          typeof core.getQualityNumberFromQualityIndex !== 'function' ||
+          typeof core.setAutoSwitchQualityFor !== 'function' ||
+          typeof core.setQualityFor !== 'function') {
+        return { status: 'unavailable' };
+      }
+    } catch (e) {
+      return { status: 'unavailable' };
+    }
+
+    let plan;
+    let currentVideoQn;
+    let currentAudioQn;
+    let videoAuto;
+    let audioAuto;
+    try {
+      currentVideoQn = coreQualityQn(core, 'video');
+      currentAudioQn = coreQualityQn(core, 'audio');
+      const videoEntries = core.getQualityList('video');
+      plan = buildDashSwitchPlan(
+        videoEntries,
+        core.getQualityList('audio'),
+        currentVideoQn,
+        qn,
+      );
+      if (!plan) {
+        const target = Number(qn);
+        const hasCurrent = Array.isArray(videoEntries) &&
+          videoEntries.some((entry) => Number(entry && entry.id) === currentVideoQn);
+        const hasTarget = Array.isArray(videoEntries) &&
+          videoEntries.some((entry) => Number(entry && entry.id) === target);
+        return {
+          status: !hasTarget ? 'unsupported' : (!hasCurrent ? 'busy' : 'unavailable'),
+        };
+      }
+      const quality = player.getQuality && player.getQuality();
+      const nowQ = Number(quality && quality.nowQ);
+      const newQ = Number(quality && quality.newQ);
+      const nowA = Number(quality && quality.nowA);
+      const newA = Number(quality && quality.newA);
+      if ((Number.isFinite(nowQ) && Number.isFinite(newQ) && nowQ !== newQ) ||
+          (Number.isFinite(nowA) && Number.isFinite(newA) && nowA !== newA)) {
+        return { status: 'busy' };
+      }
+      videoAuto = core.getAutoSwitchQualityFor && core.getAutoSwitchQualityFor('video');
+      audioAuto = core.getAutoSwitchQualityFor && core.getAutoSwitchQualityFor('audio');
+    } catch (e) {
+      return { status: 'unavailable' };
+    }
+
+    const pageUrl = location.href;
+    const restoreAuto = () => {
+      try {
+        if (typeof videoAuto === 'boolean') core.setAutoSwitchQualityFor('video', videoAuto);
+        if (typeof audioAuto === 'boolean') core.setAutoSwitchQualityFor('audio', audioAuto);
+      } catch (e) { /* old core may already be disposed */ }
+    };
+
+    let videoTask;
+    let audioTask = null;
+    try {
+      core.setAutoSwitchQualityFor('video', false);
+      videoTask = currentVideoQn === plan.videoQn
+        ? Promise.resolve(null)
+        : Promise.resolve(core.setQualityFor('video', plan.videoQn, 20));
+      if (plan.audioQn != null && currentAudioQn !== plan.audioQn) {
+        core.setAutoSwitchQualityFor('audio', false);
+        audioTask = Promise.resolve(core.setQualityFor('audio', plan.audioQn, 20));
+        let audioMonitor = null;
+        let audioTimeout = null;
+        let trackedAudioTask;
+        const audioSettled = audioTask.then(
+          () => ({ type: 'settled' }),
+          (error) => ({ type: 'failed', error }),
+        );
+        const audioCoreChanged = new Promise((resolve) => {
+          audioMonitor = setInterval(() => {
+            try {
+              const livePlayer = win.player;
+              const liveCore = livePlayer && typeof livePlayer.__core === 'function'
+                ? livePlayer.__core()
+                : null;
+              if (liveCore !== core) resolve({ type: 'core-changed' });
+            } catch (error) {
+              resolve({ type: 'core-changed' });
+            }
+          }, 250);
+        });
+        const audioTimedOut = new Promise((resolve) => {
+          audioTimeout = setTimeout(
+            () => resolve({ type: 'timeout' }),
+            DASH_SWITCH_TIMEOUT_MS,
+          );
+        });
+        trackedAudioTask = Promise.race([audioSettled, audioCoreChanged, audioTimedOut])
+          .then((outcome) => {
+            if (outcome.type === 'failed') log('DASH audio switch failed', outcome.error);
+            if (outcome.type === 'timeout') log('DASH audio switch timed out', plan.audioQn);
+          })
+          .finally(() => {
+            clearInterval(audioMonitor);
+            clearTimeout(audioTimeout);
+            if (audioSwitchInFlight === trackedAudioTask) audioSwitchInFlight = null;
+          });
+        audioSwitchInFlight = trackedAudioTask;
+      }
+    } catch (e) {
+      restoreAuto();
+      return { status: 'failed', error: e };
+    }
+
+    let monitor = null;
+    let timeout = null;
+    let sourceChanged = false;
+    const settled = videoTask.then(
+      (value) => ({ type: 'settled', result: { status: 'fulfilled', value } }),
+      (reason) => ({ type: 'settled', result: { status: 'rejected', reason } }),
+    );
+    const changed = new Promise((resolve) => {
+      monitor = setInterval(() => {
+        try {
+          const livePlayer = win.player;
+          const liveCore = livePlayer && typeof livePlayer.__core === 'function'
+            ? livePlayer.__core()
+            : null;
+          const liveVideo = livePlayer && typeof livePlayer.mediaElement === 'function'
+            ? livePlayer.mediaElement()
+            : null;
+          if (location.href !== pageUrl ||
+              livePlayer !== player ||
+              liveCore !== core ||
+              liveVideo !== video) {
+            if (liveCore !== core) {
+              resolve({ type: 'canceled' });
+            } else {
+              sourceChanged = true;
+            }
+          }
+        } catch (e) {
+          resolve({ type: 'canceled' });
+        }
+      }, 250);
+    });
+    const timedOut = new Promise((resolve) => {
+      timeout = setTimeout(() => resolve({ type: 'timeout' }), DASH_SWITCH_TIMEOUT_MS);
+    });
+    const outcome = await Promise.race([settled, changed, timedOut]);
+    clearInterval(monitor);
+    clearTimeout(timeout);
+
+    if (outcome.type === 'canceled') {
+      return { status: 'canceled' };
+    }
+    if (outcome.type === 'timeout') {
+      if (sourceChanged) return { status: 'canceled' };
+      try {
+        if (coreQualityQn(core, 'video') === plan.videoQn) {
+          return { status: 'switched', paused: !!video.paused };
+        }
+      } catch (e) { /* fall through to the safe timeout path */ }
+      restoreAuto();
+      log('DASH quality switch timed out', qn);
+      return { status: 'timeout' };
+    }
+
+    if (sourceChanged) return { status: 'canceled' };
+    const videoResult = outcome.result;
+    if (videoResult.status === 'rejected') {
+      let renderedQn = null;
+      try { renderedQn = coreQualityQn(core, 'video'); } catch (e) { /* use the error code below */ }
+      const status = renderedQn === plan.videoQn
+        ? 'switched'
+        : dashSwitchErrorStatus(
+          videoResult.reason && videoResult.reason.code,
+          renderedQn,
+          plan.videoQn,
+        );
+      if (status === 'switched') return { status: 'switched', paused: !!video.paused };
+      restoreAuto();
+      log('DASH video switch failed', videoResult.reason);
+      return { status: status, error: videoResult.reason };
+    }
+    try {
+      if (win.player !== player || player.__core() !== core || player.mediaElement() !== video) {
+        return { status: 'canceled' };
+      }
+      if (coreQualityQn(core, 'video') !== plan.videoQn) {
+        restoreAuto();
+        return { status: 'failed' };
+      }
+    } catch (e) {
+      return { status: 'canceled' };
+    }
+    return { status: 'switched', paused: !!video.paused };
+  }
+
+  function switchQuality(qn) {
+    const tier = qnTier(qn, CONFIG.maxQn);
+    if (qualitySwitchBusy()) {
+      showToast('画质切换中，请稍候…');
+      return;
+    }
+
+    store.set('qn', qn);
+    showToast('正在切到 ' + (QN_LABEL[qn] || (qn + 'P')) + '…');
+    qualitySwitchInFlight = (async () => {
+      try {
+        const result = await switchDashQuality(qn);
+        if (result.status === 'switched') {
+          showToast(
+            result.paused
+              ? '已选择 ' + (QN_LABEL[qn] || (qn + 'P')) + '，继续播放后生效'
+              : '已切到 ' + (QN_LABEL[qn] || (qn + 'P')),
+          );
+        } else if (result.status === 'unsupported') {
+          showToast((QN_LABEL[qn] || (qn + 'P')) + ' 当前视频不可用，已保持播放');
+        } else if (result.status === 'unavailable' || result.status === 'failed') {
+          if (tier === 'instant') {
+            const player = win.player;
+            if (!player || typeof player.requestQuality !== 'function') throw new Error('quality API unavailable');
+            await Promise.resolve(player.requestQuality(qn));
+            showToast('已切到 ' + (QN_LABEL[qn] || (qn + 'P')));
+          } else {
+            reloadForQuality(qn);
+          }
+        } else if (result.status === 'busy') {
+          showToast('播放器正在切换画质，请稍后重试');
+        } else if (result.status === 'timeout') {
+          showToast('无刷新切换超时，已保留当前播放');
+        }
+      } catch (e) {
+        log('DASH quality switch error', e);
+        if (tier === 'instant') {
+          showToast('画质切换失败，已保持当前播放');
+        } else {
+          reloadForQuality(qn);
+        }
+      } finally {
+        qualitySwitchInFlight = null;
+      }
+    })();
   }
 
   function installQualityControl() {
@@ -643,7 +927,15 @@
       const qn = qnFromItem(item);
 
       // 自动: clear the pin, let the native (free) handler run -> auto-locks max.
-      if (qn == null || qn === 0) { store.set('qn', 'auto'); return; }
+      if (qn == null || qn === 0) {
+        if (qualitySwitchBusy()) {
+          e.preventDefault(); e.stopImmediatePropagation();
+          showToast('画质切换中，请稍候…');
+          return;
+        }
+        store.set('qn', 'auto');
+        return;
+      }
 
       if (qnTier(qn, CONFIG.maxQn) === 'blocked') {
         e.preventDefault(); e.stopImmediatePropagation();

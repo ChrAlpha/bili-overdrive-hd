@@ -10,6 +10,8 @@ const {
   disableAudioOnlyConfig,
   installAudioOnlyReadPolicy,
   isHighPlaybackActive,
+  buildDashSwitchPlan,
+  dashSwitchErrorStatus,
 } = require('../bili-overdrive-hd.user.js');
 
 let passed = 0;
@@ -24,21 +26,61 @@ check('qnTier: 360P/480P switch in place', () => {
   assert.strictEqual(qnTier(16, 80), 'instant');
   assert.strictEqual(qnTier(32, 80), 'instant');
 });
-check('qnTier: 720P/1080P need a reload', () => {
-  assert.strictEqual(qnTier(64, 80), 'reload');
-  assert.strictEqual(qnTier(80, 80), 'reload');
+check('qnTier: 720P/1080P use the DASH fast path', () => {
+  assert.strictEqual(qnTier(64, 80), 'dash');
+  assert.strictEqual(qnTier(80, 80), 'dash');
 });
 check('qnTier: above the ceiling is blocked', () => {
   assert.strictEqual(qnTier(112, 80), 'blocked');
   assert.strictEqual(qnTier(120, 80), 'blocked');
 });
 check('qnTier: string data-value coerces', () => {
-  assert.strictEqual(qnTier('64', 80), 'reload');
+  assert.strictEqual(qnTier('64', 80), 'dash');
   assert.strictEqual(qnTier('32', 80), 'instant');
 });
 check('qnTier: ceiling of 64 makes 80 blocked', () => {
   assert.strictEqual(qnTier(80, 64), 'blocked');
-  assert.strictEqual(qnTier(64, 64), 'reload');
+  assert.strictEqual(qnTier(64, 64), 'dash');
+});
+
+// ---- buildDashSwitchPlan: validate the live manifest before touching core ----
+check('buildDashSwitchPlan: plans video and matching audio upgrades', () => {
+  const video = [{ id: 16 }, { id: 32 }, { id: 64 }, { id: 80 }];
+  const audio = [{ id: 30216 }, { id: 30232 }, { id: 30280 }];
+  assert.deepStrictEqual(buildDashSwitchPlan(video, audio, 16, 64), {
+    videoQn: 64,
+    audioQn: 30232,
+  });
+  assert.deepStrictEqual(buildDashSwitchPlan(video, audio, 32, 80), {
+    videoQn: 80,
+    audioQn: 30280,
+  });
+});
+check('buildDashSwitchPlan: tolerates string ids and optional audio tiers', () => {
+  const video = [{ id: '16' }, { id: '80' }];
+  assert.deepStrictEqual(buildDashSwitchPlan(video, [{ id: '30216' }], 16, '80'), {
+    videoQn: 80,
+    audioQn: null,
+  });
+});
+check('buildDashSwitchPlan: rejects a stale or incomplete core manifest', () => {
+  const video = [{ id: 16 }, { id: 32 }];
+  assert.strictEqual(buildDashSwitchPlan(video, [], 16, 80), null);
+  assert.strictEqual(buildDashSwitchPlan([{ id: 80 }], [], 16, 80), null);
+  assert.strictEqual(buildDashSwitchPlan(null, null, 16, 80), null);
+});
+
+// ---- dashSwitchErrorStatus: slow/busy kernel states must not force reload ----
+check('dashSwitchErrorStatus: classifies retryable and timeout outcomes', () => {
+  assert.strictEqual(dashSwitchErrorStatus(20003, 16, 80), 'busy');
+  assert.strictEqual(dashSwitchErrorStatus(20005, 16, 80), 'timeout');
+  assert.strictEqual(dashSwitchErrorStatus(20006, 16, 80), 'busy');
+  assert.strictEqual(dashSwitchErrorStatus(20008, 16, 80), 'busy');
+});
+check('dashSwitchErrorStatus: same-value is success only at the target', () => {
+  assert.strictEqual(dashSwitchErrorStatus(20004, 80, 80), 'switched');
+  assert.strictEqual(dashSwitchErrorStatus('20004', 32, 80), 'busy');
+  assert.strictEqual(dashSwitchErrorStatus(20001, 16, 80), 'failed');
 });
 
 // ---- buildResumeUrl: pin ?t= while preserving everything else ----
