@@ -216,6 +216,12 @@
     return Math.min(q, CONFIG.maxQn);
   }
 
+  let injectedHighQn = 0;
+  function setInjectedHighQn(qn) {
+    const n = Number(qn);
+    injectedHighQn = Number.isFinite(n) && n > 32 ? n : 0;
+  }
+
   /* ------------------------------------------------------------------ *
    * Pure-ish helpers around the playurl API.                            *
    * ------------------------------------------------------------------ */
@@ -341,6 +347,7 @@
           try {
             const d = getData(v);
             if (d && d.dash) {
+              setInjectedHighQn(0);
               const pgc = isBangumi();
               const cid = cidFromDash(d);
               const want = targetQn();
@@ -352,6 +359,7 @@
               const hi = cid ? getData(syncGetJson(url)) : null;
               if (hi && hasHigher(hi, d)) {
                 mergeHi(d, hi, want);
+                setInjectedHighQn(d.quality);
                 log('injected SSR playinfo', d.quality, d.accept_quality);
                 scheduleToast(d.quality);
               } else {
@@ -373,6 +381,7 @@
   // Fetch our own try_look payload, shaped like a real API response, with the
   // starting quality forced to our target. Returns a JSON string or null.
   async function buildReplacementBody(origUrl, origFetch) {
+    setInjectedHighQn(0);
     const pgc = isPgcPlayurl(origUrl);
     const want = targetQn();
     const url = buildHiUrl(parsePlayurlParams(origUrl), pgc, want);
@@ -382,6 +391,7 @@
       const d = getData(json);
       if (!d || !d.dash) return null;
       d.quality = pickStartQn(d, want);
+      setInjectedHighQn(d.quality);
       return JSON.stringify(json);
     } catch (e) { log('replacement fetch failed', e); return null; }
   }
@@ -591,6 +601,23 @@
     }, true);
   }
 
+  // The native "试看30秒" action starts a wall-clock timer that later forces
+  // qn 16. When our high-quality stream is already injected, stop that action
+  // before the player enters trial state. This never switches or retries.
+  function installTrialGuard() {
+    document.addEventListener('click', (e) => {
+      if (injectedHighQn <= 32) return;
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+      const trial = path.some((el) =>
+        el && el.classList && el.classList.contains('bpx-player-toast-confirm-login'));
+      if (!trial) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      log('blocked native timed trial', injectedHighQn);
+      showToast('已解锁 ' + (QN_LABEL[injectedHighQn] || (injectedHighQn + 'P')) + '，无需限时试看');
+    }, true);
+  }
+
   /* ------------------------------------------------------------------ *
    * Toast — a tiny "已解锁 1080P" confirmation (Shadow DOM, isolated).   *
    * ------------------------------------------------------------------ */
@@ -627,6 +654,7 @@
    * Bootstrap.                                                          *
    * ------------------------------------------------------------------ */
   // Network layer first, at document-start, before any page script runs.
+  installTrialGuard();
   installPlayinfoHook();
   installFetchHook();
   installXhrHook();
