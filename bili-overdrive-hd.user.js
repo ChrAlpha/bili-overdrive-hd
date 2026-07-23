@@ -2,9 +2,9 @@
 // @name         Bili Overdrive HD 解锁画质
 // @name:en      Bili Overdrive HD - Unlock Quality
 // @namespace    https://github.com/ChrAlpha/bili-overdrive-hd
-// @version      1.0.0
-// @description  未登录也能看 Bilibili 高画质（最高 1080P）。在文档加载早期改写播放信息，借官方 try_look 试看接口取到 1080P 流并喂给播放器，绕过未登录画质墙。自动锁最高、记忆偏好、原生菜单可手调。
-// @description:en  Watch Bilibili in high quality (up to 1080P) while logged out. Injects the official `try_look` preview streams into the player's playinfo at document-start so the player starts at 1080P. Auto-locks the highest quality, remembers your choice, native menu still works.
+// @version      1.1.0
+// @description  未登录也能看 Bilibili 高画质（最高 1080P）。在文档加载早期改写播放信息，借官方 try_look 试看接口取到 1080P 流并喂给播放器，绕过未登录画质墙。原生画质菜单可真正手选任意分辨率（480P/360P 即时切，720P/1080P 无感刷新原位续播）。自动锁最高、记忆偏好。
+// @description:en  Watch Bilibili in high quality (up to 1080P) while logged out. Injects the official `try_look` preview streams into the player's playinfo at document-start. The native quality menu now really switches to any resolution (480P/360P instantly, 720P/1080P via a seamless reload that resumes in place). Auto-locks the highest quality and remembers your choice.
 // @author       ChrAlpha
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -47,14 +47,65 @@
  * network. A `fetch` / `XHR` hook replaces those responses with our own
  * `try_look` result. Our own requests go to the *unsigned* `/x/player/playurl`
  * endpoint, which needs no WBI signature — so we never fight signing.
+ *
+ * Manual quality selection: a logged-out player only lets `requestQuality()`
+ * reach 480P (qn 32); 720P/1080P up-switches are gated client-side and can't be
+ * forced (the gate lives in closure-encapsulated stores, and even `reload()`
+ * re-applies it). The one reliable lever for those is the document-start init
+ * above — the initial quality is taken as-is, before the gate exists. So the
+ * native menu is wired to match: 480P/360P switch in place via requestQuality;
+ * 720P/1080P pin the choice and reload the page with `?t=<pos>`, so init starts
+ * at that qn and playback resumes where it left off.
  */
 
 (function () {
   'use strict';
 
+  /* ------------------------------------------------------------------ *
+   * Pure helpers (no browser deps) — also exported for Node unit tests. *
+   * ------------------------------------------------------------------ */
+  const QN_LABEL = { 16: '360P', 32: '480P', 64: '720P', 80: '1080P', 112: '1080P 高码率', 116: '1080P60', 120: '4K' };
+
+  // Which switching path a target qn needs, given our ceiling:
+  //   instant — player.requestQuality works while logged out (<=480P / qn 32)
+  //   reload  — only reachable by re-initialising at document-start (720P/1080P)
+  //   blocked — above the ceiling try_look can reach (1080P+ / 4K / HDR / 杜比)
+  function qnTier(qn, maxQn) {
+    const n = Number(qn);
+    if (!Number.isFinite(n) || n <= 32) return 'instant';
+    if (n <= maxQn) return 'reload';
+    return 'blocked';
+  }
+
+  // Same-page URL with the playback position pinned via Bilibili's ?t= param,
+  // preserving every other query param (?p= multi-part, playlist ids, …).
+  function buildResumeUrl(href, timeSec) {
+    const u = new URL(href);
+    u.searchParams.set('t', String(Math.max(0, Math.floor(Number(timeSec) || 0))));
+    return u.toString();
+  }
+
+  // qn from a menu item's visible label (fallback when data-value is absent).
+  function qnFromLabel(text) {
+    if (/1080P\s*(高码率|杜比|HDR)/.test(text)) return 112; // > our ceiling; ignore below
+    if (/1080P/.test(text)) return 80;
+    if (/720P/.test(text)) return 64;
+    if (/480P/.test(text)) return 32;
+    if (/360P/.test(text)) return 16;
+    return null; // 自动 / unknown -> leave memory alone
+  }
+
+  // Node-only test hook: export the pure helpers and stop before any browser
+  // code. This branch never runs in a browser or userscript sandbox.
+  if (typeof process !== 'undefined' && process.versions && process.versions.node &&
+      typeof module !== 'undefined' && module.exports) {
+    module.exports = { qnTier, buildResumeUrl, qnFromLabel };
+    return;
+  }
+
   // Top frame only; the player lives in the main document. @noframes covers
   // this too, but be defensive.
-  if (window.top !== window.self) return;
+  if (typeof window === 'undefined' || window.top !== window.self) return;
 
   /* ------------------------------------------------------------------ *
    * Config.                                                             *
@@ -368,20 +419,118 @@
   }
 
   /* ------------------------------------------------------------------ *
-   * Remember the user's manual quality choice via the native menu.       *
-   * Down-switches apply immediately; raising back up is gated by the     *
-   * player while logged out, so it takes effect on the next page load.   *
+   * Quality selection — make the native menu really switch for logged-  *
+   * out users.                                                          *
+   *   • <=480P (qn 32/16): player.requestQuality switches in place.     *
+   *   • 720P/1080P (64/80): the player forbids logged-out up-switches   *
+   *     mid-session, so we pin the choice and reload with ?t=<pos> —    *
+   *     document-start then initialises at that qn and resumes.         *
+   *   • 1080P+ (112) and up: genuinely 大会员-only; not reachable.       *
    * ------------------------------------------------------------------ */
-  function qnFromLabel(text) {
-    if (/1080P\s*(高码率|杜比|HDR)/.test(text)) return 112; // > our ceiling; ignore below
-    if (/1080P/.test(text)) return 80;
-    if (/720P/.test(text)) return 64;
-    if (/480P/.test(text)) return 32;
-    if (/360P/.test(text)) return 16;
-    return null; // 自动 / unknown -> leave memory alone
+  const RESUME_NS = CONFIG.storeNs + '.resume';
+
+  // qn a menu <li> targets: prefer the stable data-value, fall back to label.
+  function qnFromItem(item) {
+    const dv = item.getAttribute && item.getAttribute('data-value');
+    if (dv != null && dv !== '') {
+      const n = Number(dv);
+      if (Number.isFinite(n)) return n; // 0 == 自动
+    }
+    return qnFromLabel((item.textContent || '').trim());
   }
 
-  function installQualityMemory() {
+  function readPlayback() {
+    try {
+      const v = win.player && typeof win.player.mediaElement === 'function' ? win.player.mediaElement() : null;
+      if (v) return { t: v.currentTime || 0, paused: !!v.paused };
+    } catch (e) { /* ignore */ }
+    return { t: 0, paused: false };
+  }
+
+  function saveResume(t, paused) {
+    try {
+      sessionStorage.setItem(RESUME_NS, JSON.stringify({
+        path: location.pathname, t: Math.floor(t || 0), paused: !!paused, exp: Date.now() + 60000,
+      }));
+    } catch (e) { /* ignore */ }
+  }
+
+  // After a switch-reload, ?t= usually restores the position; this is the
+  // belt-and-suspenders fallback (e.g. pages that ignore ?t=).
+  function applyResume() {
+    let info;
+    try { info = JSON.parse(sessionStorage.getItem(RESUME_NS) || 'null'); } catch (e) { return; }
+    if (!info || info.path !== location.pathname || Date.now() > info.exp) return;
+    try { sessionStorage.removeItem(RESUME_NS); } catch (e) { /* ignore */ }
+    let n = 0;
+    const timer = setInterval(() => {
+      const p = win.player;
+      const v = p && typeof p.mediaElement === 'function' ? p.mediaElement() : null;
+      if (v && v.readyState >= 1) {
+        if (info.t > 1 && Math.abs((v.currentTime || 0) - info.t) > 2) {
+          try { v.currentTime = info.t; } catch (e) { /* ignore */ }
+        }
+        if (info.paused) { try { v.pause(); } catch (e) { /* ignore */ } }
+        clearInterval(timer);
+      }
+      if (++n > 40) clearInterval(timer); // ~20s ceiling
+    }, 500);
+  }
+
+  // Rewrite the misleading logged-out badges so the unlocked tiers read as
+  // selectable: 1080P/720P -> 「试看」, drop 480P's 「登录即享」. 1080P+ stays 大会员.
+  function relabelMenu(root) {
+    const items = (root || document).querySelectorAll('.bpx-player-ctrl-quality-menu-item');
+    items.forEach((item) => {
+      const qn = qnFromItem(item);
+      const badge = item.querySelector('.bpx-player-ctrl-quality-badge');
+      if (qn === 80 || qn === 64) {
+        if (badge && badge.textContent !== '试看') {
+          badge.textContent = '试看';
+          badge.classList.add('bohd-badge-trial');
+        }
+      } else if (qn === 32) {
+        if (badge && badge.style.display !== 'none') badge.style.display = 'none';
+      }
+    });
+  }
+
+  function switchQuality(qn) {
+    const tier = qnTier(qn, CONFIG.maxQn);
+    if (tier === 'instant') {
+      store.set('qn', qn);
+      try {
+        const p = win.player;
+        if (p && typeof p.requestQuality === 'function') p.requestQuality(qn);
+      } catch (e) { /* ignore */ }
+      return;
+    }
+    // tier === 'reload' — pin the choice + reload with the position preserved.
+    store.set('qn', qn);
+    const pb = readPlayback();
+    saveResume(pb.t, pb.paused);
+    showToast('正在切到 ' + (QN_LABEL[qn] || (qn + 'P')) + '…');
+    try { location.href = buildResumeUrl(location.href, pb.t); }
+    catch (e) { location.reload(); }
+  }
+
+  function installQualityControl() {
+    // Keep the badges honest as the player (re)renders its menu. Coalesce the
+    // player's frequent subtree mutations into at most one relabel per frame.
+    let relabelPending = false;
+    function scheduleRelabel() {
+      if (relabelPending) return;
+      relabelPending = true;
+      requestAnimationFrame(() => { relabelPending = false; relabelMenu(); });
+    }
+    try {
+      const target = document.querySelector('.bpx-player-container') || document.body;
+      if (target) {
+        new MutationObserver(scheduleRelabel).observe(target, { childList: true, subtree: true });
+      }
+    } catch (e) { /* ignore */ }
+    relabelMenu();
+
     document.addEventListener('click', (e) => {
       const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
       let item = null;
@@ -389,17 +538,22 @@
         if (el && el.classList && el.classList.contains('bpx-player-ctrl-quality-menu-item')) { item = el; break; }
       }
       if (!item) return;
-      const qn = qnFromLabel((item.textContent || '').trim());
-      if (qn == null) return;            // 自动: don't pin a number
-      if (qn > CONFIG.maxQn) return;     // 大会员-only: unreachable, ignore
-      store.set('qn', qn);
-      log('remembered manual quality', qn);
-      // Apply immediately when possible (down-switch). Up-switches are blocked
-      // by the player; they'll apply on the next load.
-      try {
-        const p = win.player;
-        if (p && typeof p.requestQuality === 'function') p.requestQuality(qn);
-      } catch (err) { /* ignore */ }
+      const qn = qnFromItem(item);
+
+      // 自动: clear the pin, let the native (free) handler run -> auto-locks max.
+      if (qn == null || qn === 0) { store.set('qn', 'auto'); return; }
+
+      if (qnTier(qn, CONFIG.maxQn) === 'blocked') {
+        e.preventDefault(); e.stopImmediatePropagation();
+        showToast((QN_LABEL[qn] || (qn + 'P')) + ' 需大会员');
+        return;
+      }
+
+      // Take over the click so the native 「登录即享」 login popup never fires,
+      // then drive the switch ourselves (in-place or via reload).
+      e.preventDefault(); e.stopImmediatePropagation();
+      log('quality chosen', qn);
+      switchQuality(qn);
     }, true);
   }
 
@@ -411,10 +565,10 @@
     if (!CONFIG.toast) return;
     toastPending = qn;
   }
-  const QN_LABEL = { 16: '360P', 32: '480P', 64: '720P', 80: '1080P', 112: '1080P+', 116: '1080P60', 120: '4K' };
-  function flushToast() {
-    if (!toastPending) return;
-    const qn = toastPending; toastPending = 0;
+  // Render a brief centred toast (Shadow DOM, style-isolated). `msg` is always
+  // one of our own constant strings, never user/page input.
+  function showToast(msg) {
+    if (!CONFIG.toast) return;
     try {
       const host = document.createElement('div');
       host.style.cssText = 'all:initial;position:fixed;left:50%;top:12%;transform:translateX(-50%);z-index:2147483647;pointer-events:none;';
@@ -422,12 +576,17 @@
       sh.innerHTML =
         '<div style="padding:8px 18px;border-radius:10px;background:rgba(0,0,0,.78);color:#fff;' +
         'font:700 16px/1.4 -apple-system,\'Segoe UI\',\'Microsoft YaHei\',sans-serif;letter-spacing:1px;' +
-        'opacity:0;transition:opacity .2s;">已解锁 ' + (QN_LABEL[qn] || (qn + 'P')) + '</div>';
+        'opacity:0;transition:opacity .2s;">' + msg + '</div>';
       (document.body || document.documentElement).appendChild(host);
       const box = sh.firstChild;
       requestAnimationFrame(() => { box.style.opacity = '1'; });
       setTimeout(() => { box.style.opacity = '0'; setTimeout(() => host.remove(), 300); }, 1600);
     } catch (e) { /* ignore */ }
+  }
+  function flushToast() {
+    if (!toastPending) return;
+    const qn = toastPending; toastPending = 0;
+    showToast('已解锁 ' + (QN_LABEL[qn] || (qn + 'P')));
   }
 
   /* ------------------------------------------------------------------ *
@@ -440,7 +599,8 @@
 
   // UI wiring needs the DOM.
   function ready() {
-    installQualityMemory();
+    installQualityControl();
+    applyResume();
     flushToast();
     // The toast may be scheduled by an SSR injection that ran before <body>
     // existed; poll briefly to surface it once the page is alive.
