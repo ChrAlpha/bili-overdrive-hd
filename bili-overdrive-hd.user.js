@@ -2,7 +2,7 @@
 // @name         Bili Overdrive HD 解锁画质
 // @name:en      Bili Overdrive HD - Unlock Quality
 // @namespace    https://github.com/ChrAlpha/bili-overdrive-hd
-// @version      1.1.1
+// @version      1.1.2
 // @description  未登录也能看 Bilibili 高画质（最高 1080P）。在文档加载早期改写播放信息，借官方 try_look 试看接口取到 1080P 流并喂给播放器，绕过未登录画质墙。原生画质菜单可真正手选任意分辨率（480P/360P 即时切，720P/1080P 无感刷新原位续播）。自动锁最高、记忆偏好。
 // @description:en  Watch Bilibili in high quality (up to 1080P) while logged out. Injects the official `try_look` preview streams into the player's playinfo at document-start. The native quality menu now really switches to any resolution (480P/360P instantly, 720P/1080P via a seamless reload that resumes in place). Auto-locks the highest quality and remembers your choice.
 // @author       ChrAlpha
@@ -29,10 +29,9 @@
  *      Bilibili's own preview path — verified reproducibly. (1080P+ / 60fps /
  *      4K / HDR still require login + 大会员; those are a real backend wall.)
  *
- *   2. Frontend: the web player will NOT request or switch *up* to >480P while
- *      logged out, and the old "试用最高画质" trial UI has been removed — so
- *      there is no player-initiated high-qn request to intercept, and nothing
- *      to "trial-hijack" anymore. `requestQuality(80)` simply no-ops.
+ *   2. Frontend: the web player will NOT freely switch *up* to >480P while
+ *      logged out. Its optional "试看30秒" action also starts a wall-clock
+ *      downgrade timer, while a direct `requestQuality(80)` is denied.
  *
  * The robust way through both layers: the first playinfo is server-side
  * rendered into the page as `window.__playinfo__`. At document-start we install
@@ -117,11 +116,66 @@
     });
   }
 
+  // Give this document a virtual view of the one player setting we need. The
+  // origin-wide stored value is never changed, so other tabs and later visits
+  // keep their own Bilibili preference.
+  function installAudioOnlyReadPolicy(storage, storageProto, key, shouldApply) {
+    try {
+      const original = storageProto && storageProto.getItem;
+      if (typeof original !== 'function') return null;
+      const wrapped = function (name) {
+        const raw = original.apply(this, arguments);
+        if (this !== storage || name !== key) return raw;
+        try { if (!shouldApply()) return raw; }
+        catch (e) { return raw; }
+        const patched = disableAudioOnlyConfig(raw);
+        return patched == null ? raw : patched;
+      };
+      storageProto.getItem = wrapped;
+      if (storageProto.getItem !== wrapped) return null;
+      let active = true;
+      return function restore() {
+        if (!active) return;
+        active = false;
+        try { if (storageProto.getItem === wrapped) storageProto.getItem = original; }
+        catch (e) { /* another script owns the method now */ }
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // The native trial should only be suppressed while an injected high-quality
+  // stream is actually selected or rendered, never after a manual down-switch.
+  function isHighPlaybackActive(quality, videoWidth, videoHeight) {
+    const pending = Number(quality && quality.newQ);
+    const real = Number(quality && quality.realQ);
+    const current = Number(quality && quality.nowQ);
+    if ((Number.isFinite(pending) && pending > 0 && pending <= 32) ||
+        (Number.isFinite(real) && real > 0 && real <= 32) ||
+        (Number.isFinite(current) && current > 0 && current <= 32)) return false;
+    if (Number.isFinite(real) && real > 32) return true;
+    if (Number.isFinite(current) && current > 32) return true;
+    const width = Number(videoWidth);
+    const height = Number(videoHeight);
+    if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+      return Math.min(width, height) > 480;
+    }
+    return false;
+  }
+
   // Node-only test hook: export the pure helpers and stop before any browser
   // code. This branch never runs in a browser or userscript sandbox.
   if (typeof process !== 'undefined' && process.versions && process.versions.node &&
       typeof module !== 'undefined' && module.exports) {
-    module.exports = { qnTier, buildResumeUrl, qnFromLabel, disableAudioOnlyConfig };
+    module.exports = {
+      qnTier,
+      buildResumeUrl,
+      qnFromLabel,
+      disableAudioOnlyConfig,
+      installAudioOnlyReadPolicy,
+      isHighPlaybackActive,
+    };
     return;
   }
 
@@ -152,18 +206,6 @@
 
   // Patch the page's real objects, not the userscript sandbox's view.
   const win = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
-
-  // Bilibili normally removes the video buffer after a hidden-tab timeout and
-  // rebuilds it at the anonymous qn when the tab returns. Disable that one
-  // built-in optimization before the player reads its KV config. This is a
-  // single initialization policy, not a visibility watcher or quality retry.
-  try {
-    const key = 'bilibili_player_kv_config';
-    const storage = win.localStorage;
-    const raw = storage.getItem(key);
-    const next = disableAudioOnlyConfig(raw);
-    if (next != null && next !== raw) storage.setItem(key, next);
-  } catch (e) { /* keep the normal player path if storage is unavailable */ }
 
   // Single-instance guard: a sentinel on <html> is shared across sandbox
   // realms and always writable, so double-installs (e.g. HD + another fork)
@@ -215,6 +257,22 @@
     if (!QN_LADDER.includes(q)) q = CONFIG.maxQn;
     return Math.min(q, CONFIG.maxQn);
   }
+
+  // Bilibili normally removes the video buffer after a hidden-tab timeout and
+  // rebuilds it at the anonymous qn when the tab returns. For this document
+  // only, expose that built-in optimization as disabled whenever HD is the
+  // target. This is a read-only initialization policy: no visibility watcher,
+  // quality retry, cross-tab storage write, or persistent preference.
+  try {
+    const storage = win.localStorage;
+    const PageObject = win.Object || Object;
+    installAudioOnlyReadPolicy(
+      storage,
+      PageObject.getPrototypeOf(storage),
+      'bilibili_player_kv_config',
+      () => !/(^|;\s*)DedeUserID=/.test(document.cookie) && targetQn() > 32,
+    );
+  } catch (e) { /* keep the normal player path if storage is unavailable */ }
 
   let injectedHighQn = 0;
   function setInjectedHighQn(qn) {
@@ -606,15 +664,25 @@
   // before the player enters trial state. This never switches or retries.
   function installTrialGuard() {
     document.addEventListener('click', (e) => {
-      if (injectedHighQn <= 32) return;
       const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
-      const trial = path.some((el) =>
+      const trial = path.find((el) =>
         el && el.classList && el.classList.contains('bpx-player-toast-confirm-login'));
       if (!trial) return;
+      let quality = null;
+      let video = null;
+      try {
+        const player = win.player;
+        quality = player && typeof player.getQuality === 'function' ? player.getQuality() : null;
+        video = player && typeof player.mediaElement === 'function' ? player.mediaElement() : null;
+      } catch (err) { /* leave the native action alone if state is unavailable */ }
+      const container = trial.closest && trial.closest('.bpx-player-container');
+      if (!container || !video || !container.contains(video) ||
+          !isHighPlaybackActive(quality, video.videoWidth, video.videoHeight)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      log('blocked native timed trial', injectedHighQn);
-      showToast('已解锁 ' + (QN_LABEL[injectedHighQn] || (injectedHighQn + 'P')) + '，无需限时试看');
+      const liveQn = Number(quality && (quality.realQ || quality.nowQ)) || injectedHighQn;
+      log('blocked native timed trial', liveQn);
+      showToast('已解锁 ' + (QN_LABEL[liveQn] || 'HD') + '，无需限时试看');
     }, true);
   }
 

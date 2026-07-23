@@ -8,6 +8,8 @@ const {
   buildResumeUrl,
   qnFromLabel,
   disableAudioOnlyConfig,
+  installAudioOnlyReadPolicy,
+  isHighPlaybackActive,
 } = require('../bili-overdrive-hd.user.js');
 
 let passed = 0;
@@ -105,6 +107,80 @@ check('disableAudioOnlyConfig: refuses malformed or incompatible storage', () =>
   assert.strictEqual(disableAudioOnlyConfig('[]'), null);
   assert.strictEqual(disableAudioOnlyConfig('{"dash_config":[]}'), null);
   assert.strictEqual(disableAudioOnlyConfig('{"dash_config":{"audio_only_config":[]}}'), null);
+});
+
+function fakeStorage(initial) {
+  const values = new Map(Object.entries(initial || {}));
+  const proto = {
+    getItem(key) { return values.has(key) ? values.get(key) : null; },
+  };
+  return {
+    storage: Object.create(proto),
+    proto,
+    set: (key, value) => values.set(key, value),
+  };
+}
+
+// ---- installAudioOnlyReadPolicy: tab-local virtual config, no storage write ----
+check('installAudioOnlyReadPolicy: exposes false without changing stored data', () => {
+  const key = 'player';
+  const raw = '{"other":1}';
+  const fake = fakeStorage({ [key]: raw });
+  const restore = installAudioOnlyReadPolicy(fake.storage, fake.proto, key, () => true);
+  assert.strictEqual(JSON.parse(fake.storage.getItem(key)).dash_config.audio_only_config.enabled, false);
+  restore();
+  assert.strictEqual(fake.storage.getItem(key), raw);
+});
+check('installAudioOnlyReadPolicy: tracks later site updates without persisting false', () => {
+  const raw = '{"dash_config":{"audio_only_config":{"enabled":true,"default_time":45}}}';
+  const fake = fakeStorage();
+  installAudioOnlyReadPolicy(fake.storage, fake.proto, 'player', () => true);
+  fake.set('player', raw);
+  const viewed = JSON.parse(fake.storage.getItem('player'));
+  assert.deepStrictEqual(viewed.dash_config.audio_only_config, { enabled: false, default_time: 45 });
+  assert.strictEqual(fake.proto.getItem.call({ other: true }, 'player'), raw);
+});
+check('installAudioOnlyReadPolicy: dynamically stands down for low quality', () => {
+  const fake = fakeStorage({ player: '{"dash_config":{"audio_only_config":{"enabled":true}}}' });
+  let enabled = true;
+  installAudioOnlyReadPolicy(fake.storage, fake.proto, 'player', () => enabled);
+  assert.strictEqual(JSON.parse(fake.storage.getItem('player')).dash_config.audio_only_config.enabled, false);
+  enabled = false;
+  assert.strictEqual(JSON.parse(fake.storage.getItem('player')).dash_config.audio_only_config.enabled, true);
+});
+check('installAudioOnlyReadPolicy: restore does not clobber a later wrapper', () => {
+  const fake = fakeStorage();
+  const restore = installAudioOnlyReadPolicy(fake.storage, fake.proto, 'player', () => true);
+  const later = function () { return 'later'; };
+  fake.proto.getItem = later;
+  restore();
+  assert.strictEqual(fake.proto.getItem, later);
+});
+check('installAudioOnlyReadPolicy: fails open when its policy throws', () => {
+  const raw = '{"dash_config":{"audio_only_config":{"enabled":true}}}';
+  const fake = fakeStorage({ player: raw });
+  installAudioOnlyReadPolicy(fake.storage, fake.proto, 'player', () => { throw new Error('unavailable'); });
+  assert.strictEqual(fake.storage.getItem('player'), raw);
+});
+
+// ---- isHighPlaybackActive: live trial-guard state, not stale injection state ----
+check('isHighPlaybackActive: explicit low qn wins over old HD frames', () => {
+  assert.strictEqual(isHighPlaybackActive({ realQ: 16, nowQ: 16 }, 1920, 1080), false);
+});
+check('isHighPlaybackActive: selected HD survives low-resolution ABR startup', () => {
+  assert.strictEqual(isHighPlaybackActive({ newQ: 0, realQ: 80 }, 640, 360), true);
+  assert.strictEqual(isHighPlaybackActive({ newQ: 0, realQ: 80 }, 1920, 1080), true);
+});
+check('isHighPlaybackActive: any reliable low signal fails open', () => {
+  assert.strictEqual(isHighPlaybackActive({ newQ: 80, realQ: 16, nowQ: 16 }, 1920, 1080), false);
+  assert.strictEqual(isHighPlaybackActive({ newQ: 16, realQ: 80, nowQ: 80 }, 1920, 1080), false);
+});
+check('isHighPlaybackActive: falls back to dimensions only when qn is unknown', () => {
+  assert.strictEqual(isHighPlaybackActive({ realQ: 64, nowQ: 0 }, 0, 0), true);
+  assert.strictEqual(isHighPlaybackActive({ realQ: 32, nowQ: 80 }, 0, 0), false);
+  assert.strictEqual(isHighPlaybackActive(null, 1280, 720), true);
+  assert.strictEqual(isHighPlaybackActive(null, 854, 480), false);
+  assert.strictEqual(isHighPlaybackActive(null, 480, 854), false);
 });
 
 console.log('\n' + passed + ' checks passed');
