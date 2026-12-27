@@ -2,7 +2,7 @@
 // @name         Bili Overdrive HD 解锁画质
 // @name:en      Bili Overdrive HD - Unlock Quality
 // @namespace    https://github.com/ChrAlpha/bili-overdrive-hd
-// @version      1.2.0
+// @version      1.3.0
 // @description  未登录也能看 Bilibili 高画质（最高 1080P）。在文档加载早期改写播放信息，借官方 try_look 试看接口取到 1080P 流并喂给播放器，绕过未登录画质墙。原生画质菜单可真正无刷新切换任意可用分辨率，并在播放器不支持时保进度回退。自动锁最高、记忆偏好。
 // @description:en  Watch Bilibili in high quality (up to 1080P) while logged out. Injects the official `try_look` preview streams into the player's playinfo at document-start. The native quality menu switches in place across every available representation, with a resume-preserving fallback when the live player cannot. Auto-locks the highest quality and remembers your choice.
 // @author       ChrAlpha
@@ -29,23 +29,32 @@
  *      Bilibili's own preview path — verified reproducibly. (1080P+ / 60fps /
  *      4K / HDR still require login + 大会员; those are a real backend wall.)
  *
- *   2. Frontend: the web player will NOT freely switch *up* to >480P while
- *      logged out. Its optional "试看30秒" action also starts a wall-clock
- *      downgrade timer, while a direct `requestQuality(80)` is denied.
+ *   2. Frontend: the web player always *starts* logged-out UGC at 360P,
+ *      whatever playinfo.quality says, and `requestQuality(80)` is denied.
+ *      Its own previews are timed: the "试看30秒" button and the automatic
+ *      "高清试看" experiment both fall back to 360P after 30 seconds.
  *
- * The robust way through both layers: the first playinfo is server-side
- * rendered into the page as `window.__playinfo__`. At document-start we install
- * a setter on it; when Bilibili assigns the (480P-capped) object, we do a
- * synchronous `try_look=1` request, swap the 1080P DASH/qualities into that
- * object *before the player ever reads it*, and set `quality` to our target.
- * The player then *initialises* at 1080P — which sidesteps the "switch-up" gate
- * entirely (it's the starting quality, not an up-switch).
+ * The way through both layers: the player has to *have* the 1080P streams, and
+ * something has to *select* them.
  *
- * For in-place SPA navigation (playlist / 番剧 episode switch in the same tab),
- * there is no fresh SSR `__playinfo__`; the player fetches playurl over the
- * network. A `fetch` / `XHR` hook replaces those responses with our own
- * `try_look` result. Our own requests go to the *unsigned* `/x/player/playurl`
- * endpoint, which needs no WBI signature — so we never fight signing.
+ *   - Have: `window.__playinfo__` may be server-side rendered into the page. A
+ *     setter installed at document-start does a synchronous `try_look=1`
+ *     request and swaps the 1080P DASH/qualities into that object before the
+ *     player reads it. When the page carries no SSR playinfo, the player
+ *     requests playurl itself and the network hook below covers it.
+ *   - Select: the quality keeper drives the DASH kernel directly as soon as a
+ *     stream is initialised — early enough that playback starts in 1080P — and
+ *     puts the chosen quality back if a new kernel resets it to 360P.
+ *
+ * The automatic "高清试看" experiment is opted out of (its daily allowance reads
+ * as used up in this document), because it swaps in a kernel without our
+ * streams when its 30 seconds are over.
+ *
+ * The same goes for in-place SPA navigation (next part / playlist): the player
+ * fetches playurl over the network. A `fetch` / `XHR` hook replaces those
+ * responses with our own `try_look` result. Our own requests go to the
+ * *unsigned* `/x/player/playurl` endpoint, which needs no WBI signature — so we
+ * never fight signing.
  *
  * Manual quality selection: the public `requestQuality()` gate still stops
  * logged-out up-switches above 480P. The DASH kernel behind that facade already
@@ -99,7 +108,27 @@
     }
     if (code === 20003 || code === 20006 || code === 20008) return 'busy';
     if (code === 20005) return 'timeout';
+    if (code === 20009) return 'near-end';
     return 'failed';
+  }
+
+  // The representation to hold for a wanted qn: the best one available that
+  // does not exceed it. null when the live manifest has nothing suitable.
+  function pickKeepQn(videoEntries, wantQn) {
+    const want = Number(wantQn);
+    if (!Array.isArray(videoEntries) || !Number.isFinite(want)) return null;
+    const ids = videoEntries
+      .map((entry) => Number(entry && entry.id))
+      .filter((id) => Number.isFinite(id) && id > 0 && id <= want);
+    return ids.length ? Math.max(...ids) : null;
+  }
+
+  // Wait before the next automatic switch, given how many were already spent on
+  // this stream. null means stop: a link or player that keeps dropping the
+  // quality must not be fought forever.
+  const KEEP_BACKOFF_MS = [0, 2000, 5000, 15000, 30000];
+  function keepRetryDelay(attempts) {
+    return attempts < KEEP_BACKOFF_MS.length ? KEEP_BACKOFF_MS[attempts] : null;
   }
 
   // Same-page URL with the playback position pinned via Bilibili's ?t= param,
@@ -142,10 +171,18 @@
     });
   }
 
-  // Give this document a virtual view of the one player setting we need. The
-  // origin-wide stored value is never changed, so other tabs and later visits
-  // keep their own Bilibili preference.
-  function installAudioOnlyReadPolicy(storage, storageProto, key, shouldApply) {
+  // The player's own "高清试看" experiment plays ~30s of 1080P on a second
+  // kernel, then swaps the 360P one back in, discarding our stream. It stands
+  // down once its daily allowance reads as used up. `count` only has to be at
+  // or above the player's limit (5 at the time of writing).
+  function exhaustedTrialRecord(now) {
+    return JSON.stringify({ date: now.toDateString(), count: 99 });
+  }
+
+  // Give this document a virtual view of one player setting. The origin-wide
+  // stored value is never changed, so other tabs and later visits keep their
+  // own Bilibili preference. `transform` returns null to leave a value alone.
+  function installStorageReadPolicy(storage, storageProto, key, transform, shouldApply) {
     try {
       const original = storageProto && storageProto.getItem;
       if (typeof original !== 'function') return null;
@@ -154,7 +191,7 @@
         if (this !== storage || name !== key) return raw;
         try { if (!shouldApply()) return raw; }
         catch (e) { return raw; }
-        const patched = disableAudioOnlyConfig(raw);
+        const patched = transform(raw);
         return patched == null ? raw : patched;
       };
       storageProto.getItem = wrapped;
@@ -169,6 +206,10 @@
     } catch (e) {
       return null;
     }
+  }
+
+  function installAudioOnlyReadPolicy(storage, storageProto, key, shouldApply) {
+    return installStorageReadPolicy(storage, storageProto, key, disableAudioOnlyConfig, shouldApply);
   }
 
   // The native trial should only be suppressed while an injected high-quality
@@ -203,6 +244,10 @@
       isHighPlaybackActive,
       buildDashSwitchPlan,
       dashSwitchErrorStatus,
+      pickKeepQn,
+      keepRetryDelay,
+      exhaustedTrialRecord,
+      installStorageReadPolicy,
     };
     return;
   }
@@ -230,7 +275,8 @@
    * Logged-in users already get >=1080P natively — stand down so we     *
    * never interfere with their account / 大会员 streams.                 *
    * ------------------------------------------------------------------ */
-  if (/(^|;\s*)DedeUserID=/.test(document.cookie)) return;
+  const isLoggedIn = () => /(^|;\s*)DedeUserID=/.test(document.cookie);
+  if (isLoggedIn()) return;
 
   // Patch the page's real objects, not the userscript sandbox's view.
   const win = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
@@ -291,14 +337,24 @@
   // only, expose that built-in optimization as disabled whenever HD is the
   // target. This is a read-only initialization policy: no visibility watcher,
   // quality retry, cross-tab storage write, or persistent preference.
+  //
+  // The timed "高清试看" experiment is opted out of the same way, whatever the
+  // target: it would override a deliberate 360P choice just as well.
   try {
     const storage = win.localStorage;
-    const PageObject = win.Object || Object;
+    const storageProto = (win.Object || Object).getPrototypeOf(storage);
     installAudioOnlyReadPolicy(
       storage,
-      PageObject.getPrototypeOf(storage),
+      storageProto,
       'bilibili_player_kv_config',
-      () => !/(^|;\s*)DedeUserID=/.test(document.cookie) && targetQn() > 32,
+      () => !isLoggedIn() && targetQn() > 32,
+    );
+    installStorageReadPolicy(
+      storage,
+      storageProto,
+      'bpx_high_quality_startup',
+      () => exhaustedTrialRecord(new Date()),
+      () => !isLoggedIn(),
     );
   } catch (e) { /* keep the normal player path if storage is unavailable */ }
 
@@ -447,8 +503,8 @@
               if (hi && hasHigher(hi, d)) {
                 mergeHi(d, hi, want);
                 setInjectedHighQn(d.quality);
+                keeper.wake();
                 log('injected SSR playinfo', d.quality, d.accept_quality);
-                scheduleToast(d.quality);
               } else {
                 log('no higher stream available for SSR playinfo', { cid: cid, hi: !!hi });
               }
@@ -468,6 +524,7 @@
   // Fetch our own try_look payload, shaped like a real API response, with the
   // starting quality forced to our target. Returns a JSON string or null.
   async function buildReplacementBody(origUrl, origFetch) {
+    if (isLoggedIn()) return null; // signed in without a page load: hands off
     const generation = ++replacementRequestGeneration;
     setInjectedHighQn(0);
     const pgc = isPgcPlayurl(origUrl);
@@ -480,6 +537,7 @@
       if (!d || !d.dash) return null;
       d.quality = pickStartQn(d, want);
       if (generation === replacementRequestGeneration) setInjectedHighQn(d.quality);
+      keeper.wake();
       return JSON.stringify(json);
     } catch (e) { log('replacement fetch failed', e); return null; }
   }
@@ -853,14 +911,16 @@
     return { status: 'switched', paused: !!video.paused };
   }
 
-  function switchQuality(qn) {
+  // `remember` is what gets stored as the preference (自动 stores 'auto').
+  function switchQuality(qn, remember = qn) {
     const tier = qnTier(qn, CONFIG.maxQn);
     if (qualitySwitchBusy()) {
       showToast('画质切换中，请稍候…');
       return;
     }
 
-    store.set('qn', qn);
+    store.set('qn', remember);
+    keeper.rearm();
     showToast('正在切到 ' + (QN_LABEL[qn] || (qn + 'P')) + '…');
     qualitySwitchInFlight = (async () => {
       try {
@@ -882,6 +942,8 @@
           } else {
             reloadForQuality(qn);
           }
+        } else if (result.status === 'near-end') {
+          showToast('视频即将结束，已保持当前画质');
         } else if (result.status === 'busy') {
           showToast('播放器正在切换画质，请稍后重试');
         } else if (result.status === 'timeout') {
@@ -899,6 +961,93 @@
       }
     })();
   }
+
+  /* ------------------------------------------------------------------ *
+   * Quality keeper — hold the chosen quality for the whole session.      *
+   *                                                                      *
+   * The player now hard-codes 360P as the starting quality of logged-out *
+   * UGC playback and ignores playinfo.quality, so injecting the streams  *
+   * is no longer enough: something has to select them. The same reset    *
+   * happens whenever a new kernel is built (next part/episode, expired   *
+   * CDN URLs, …). Polling covers all of these without depending on       *
+   * internal event names, and is a no-op while the quality is right. It  *
+   * runs fast only while a new stream is loading: switching before the   *
+   * first segment is fetched avoids playing buffered 360P first.         *
+   * ------------------------------------------------------------------ */
+  const KEEP_FAST_MS = 25;
+  const KEEP_IDLE_MS = 1000;
+  const KEEP_FAST_WINDOW_MS = 10000;
+  const KEEP_STABLE_MS = 60000; // held this long -> forgive earlier attempts
+  const keeper = {
+    core: null,
+    attempts: 0,
+    retryAt: 0,
+    heldSince: 0,
+    announced: false,
+    timer: 0,
+    fastUntil: 0,
+
+    // A new stream is on its way: watch closely for its kernel.
+    wake() {
+      this.fastUntil = Date.now() + KEEP_FAST_WINDOW_MS;
+      this.run();
+    },
+
+    run() {
+      clearTimeout(this.timer);
+      try { this.tick(); } catch (e) { log('keeper error', e); }
+      this.timer = setTimeout(() => this.run(), Date.now() < this.fastUntil ? KEEP_FAST_MS : KEEP_IDLE_MS);
+    },
+
+    rearm() {
+      this.attempts = 0;
+      this.retryAt = 0;
+      this.heldSince = 0;
+    },
+
+    tick() {
+      if (qualitySwitchBusy() || isLoggedIn()) return;
+      const player = win.player;
+      const core = player && typeof player.__core === 'function' ? player.__core() : null;
+      const video = player && typeof player.mediaElement === 'function' ? player.mediaElement() : null;
+      if (!core || typeof core.getQualityList !== 'function' || !video) return;
+      // Switching is rejected or lost until the stream is initialised.
+      const ready = core.state && typeof core.state.initialized === 'boolean'
+        ? core.state.initialized
+        : video.readyState >= 1;
+      if (!ready) return;
+      if (core !== this.core) {
+        this.core = core;
+        this.rearm();
+      }
+      const want = pickKeepQn(core.getQualityList('video'), targetQn());
+      if (want == null) return;
+
+      const now = Date.now();
+      if (coreQualityQn(core, 'video') === want) {
+        // Logged-out ABR is capped at 360P, so leaving it on would undo HD.
+        if (want > 32 && core.getAutoSwitchQualityFor('video')) core.setAutoSwitchQualityFor('video', false);
+        if (!this.heldSince) this.heldSince = now;
+        if (now - this.heldSince > KEEP_STABLE_MS) this.attempts = 0;
+        if (want > 32 && !this.announced) {
+          this.announced = true;
+          showToast('已解锁 ' + (QN_LABEL[want] || (want + 'P')));
+        }
+        return;
+      }
+
+      this.heldSince = 0;
+      if (now < this.retryAt || keepRetryDelay(this.attempts) == null) return;
+      this.attempts++;
+      log('keeper: switching to', want, 'attempt', this.attempts);
+      qualitySwitchInFlight = switchDashQuality(want)
+        .then((result) => { log('keeper:', result.status); }, (e) => { log('keeper failed', e); })
+        .finally(() => {
+          qualitySwitchInFlight = null;
+          this.retryAt = Date.now() + (keepRetryDelay(this.attempts) || 0);
+        });
+    },
+  };
 
   function installQualityControl() {
     // Keep the badges honest as the player (re)renders its menu. Coalesce the
@@ -926,14 +1075,14 @@
       if (!item) return;
       const qn = qnFromItem(item);
 
-      // 自动: clear the pin, let the native (free) handler run -> auto-locks max.
+      // 自动: clear the pin and hold the best available. The native handler
+      // would re-enable logged-out ABR, which is capped at 360P.
       if (qn == null || qn === 0) {
-        if (qualitySwitchBusy()) {
-          e.preventDefault(); e.stopImmediatePropagation();
-          showToast('画质切换中，请稍候…');
-          return;
-        }
-        store.set('qn', 'auto');
+        let best = null;
+        try { best = pickKeepQn(win.player.__core().getQualityList('video'), CONFIG.maxQn); } catch (err) { /* native */ }
+        if (best == null) { store.set('qn', 'auto'); return; }
+        e.preventDefault(); e.stopImmediatePropagation();
+        switchQuality(best, 'auto');
         return;
       }
 
@@ -981,11 +1130,6 @@
   /* ------------------------------------------------------------------ *
    * Toast — a tiny "已解锁 1080P" confirmation (Shadow DOM, isolated).   *
    * ------------------------------------------------------------------ */
-  let toastPending = 0;
-  function scheduleToast(qn) {
-    if (!CONFIG.toast) return;
-    toastPending = qn;
-  }
   // Render a brief centred toast (Shadow DOM, style-isolated). `msg` is always
   // one of our own constant strings, never user/page input.
   function showToast(msg) {
@@ -1004,11 +1148,6 @@
       setTimeout(() => { box.style.opacity = '0'; setTimeout(() => host.remove(), 300); }, 1600);
     } catch (e) { /* ignore */ }
   }
-  function flushToast() {
-    if (!toastPending) return;
-    const qn = toastPending; toastPending = 0;
-    showToast('已解锁 ' + (QN_LABEL[qn] || (qn + 'P')));
-  }
 
   /* ------------------------------------------------------------------ *
    * Bootstrap.                                                          *
@@ -1018,16 +1157,12 @@
   installPlayinfoHook();
   installFetchHook();
   installXhrHook();
+  keeper.wake();
 
   // UI wiring needs the DOM.
   function ready() {
     installQualityControl();
     applyResume();
-    flushToast();
-    // The toast may be scheduled by an SSR injection that ran before <body>
-    // existed; poll briefly to surface it once the page is alive.
-    let n = 0;
-    const t = setInterval(() => { flushToast(); if (++n > 20) clearInterval(t); }, 500);
   }
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', ready, { once: true });

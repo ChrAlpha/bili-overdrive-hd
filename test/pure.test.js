@@ -12,6 +12,10 @@ const {
   isHighPlaybackActive,
   buildDashSwitchPlan,
   dashSwitchErrorStatus,
+  pickKeepQn,
+  keepRetryDelay,
+  exhaustedTrialRecord,
+  installStorageReadPolicy,
 } = require('../bili-overdrive-hd.user.js');
 
 let passed = 0;
@@ -81,6 +85,33 @@ check('dashSwitchErrorStatus: same-value is success only at the target', () => {
   assert.strictEqual(dashSwitchErrorStatus(20004, 80, 80), 'switched');
   assert.strictEqual(dashSwitchErrorStatus('20004', 32, 80), 'busy');
   assert.strictEqual(dashSwitchErrorStatus(20001, 16, 80), 'failed');
+});
+
+check('dashSwitchErrorStatus: near the end keeps playing instead of reloading', () => {
+  assert.strictEqual(dashSwitchErrorStatus(20009, 16, 80), 'near-end');
+});
+
+// ---- pickKeepQn / keepRetryDelay: what the keeper holds, and how hard ----
+check('pickKeepQn: best representation not above the wanted qn', () => {
+  const video = [{ id: 16 }, { id: '32' }, { id: 64 }, { id: 80 }, { id: 80 }];
+  assert.strictEqual(pickKeepQn(video, 80), 80);
+  assert.strictEqual(pickKeepQn(video, 32), 32);
+  assert.strictEqual(pickKeepQn([{ id: 16 }, { id: 64 }], 80), 64);
+  assert.strictEqual(pickKeepQn([{ id: 16 }, { id: 120 }], 80), 16);
+});
+check('pickKeepQn: nothing suitable -> null', () => {
+  assert.strictEqual(pickKeepQn([], 80), null);
+  assert.strictEqual(pickKeepQn(null, 80), null);
+  assert.strictEqual(pickKeepQn([{ id: 64 }], 32), null);
+  assert.strictEqual(pickKeepQn([{ id: 16 }], NaN), null);
+});
+check('keepRetryDelay: immediate first try, growing waits, then stops', () => {
+  assert.strictEqual(keepRetryDelay(0), 0);
+  const delays = [];
+  let n = 0;
+  while (keepRetryDelay(n) != null) delays.push(keepRetryDelay(n++));
+  assert.ok(delays.length > 1 && delays.length < 10);
+  assert.deepStrictEqual(delays, [...delays].sort((a, b) => a - b));
 });
 
 // ---- buildResumeUrl: pin ?t= while preserving everything else ----
@@ -203,6 +234,25 @@ check('installAudioOnlyReadPolicy: fails open when its policy throws', () => {
   const fake = fakeStorage({ player: raw });
   installAudioOnlyReadPolicy(fake.storage, fake.proto, 'player', () => { throw new Error('unavailable'); });
   assert.strictEqual(fake.storage.getItem('player'), raw);
+});
+
+// ---- exhaustedTrialRecord: opt out of the native timed 1080P preview ----
+check('exhaustedTrialRecord: reads as today\'s allowance being used up', () => {
+  const now = new Date();
+  const record = JSON.parse(exhaustedTrialRecord(now));
+  assert.strictEqual(record.date, now.toDateString());
+  assert.ok(Number.isInteger(record.count) && record.count >= 5);
+});
+check('installStorageReadPolicy: virtual trial record, stored value untouched', () => {
+  const key = 'bpx_high_quality_startup';
+  const fake = fakeStorage();
+  const restore = installStorageReadPolicy(
+    fake.storage, fake.proto, key, () => exhaustedTrialRecord(new Date()), () => true,
+  );
+  assert.ok(JSON.parse(fake.storage.getItem(key)).count >= 5);
+  assert.strictEqual(fake.storage.getItem('other'), null);
+  restore();
+  assert.strictEqual(fake.storage.getItem(key), null);
 });
 
 // ---- isHighPlaybackActive: live trial-guard state, not stale injection state ----
