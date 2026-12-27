@@ -11,15 +11,15 @@ A Tampermonkey userscript that unlocks **up to 1080P on Bilibili while logged ou
 ## 功能 Features
 
 - **未登录最高 1080P**：把原本锁死的 `480P` 提升到 `1080P`（qn 80）。
-- **原生菜单真正可选**：画质菜单里任意分辨率都能选 —— **480P/360P 即时切换**，**720P/1080P 记住选择并「无感刷新 + 原位续播」** 切过去（未登录播放器禁止中途向上切,这是唯一可靠路径）。1080P/720P 的「登录即享」角标会改成「试看」。
+- **原生菜单真正可选**：画质菜单里任意分辨率都能选 —— 360P–1080P 都**原地无刷新切换**，并记住选择；仅当播放器内核接口不可用时，才退回「刷新 + 原位续播」。1080P/720P 的「登录即享」角标会改成「试看」。
 - **自动锁最高**：每次加载自动选可用的最高画质（上限 1080P），并记忆你的偏好。
+- **持续保持**：换集、播放器重建内核后自动恢复所选画质；同时屏蔽 B 站自带的 30 秒限时「高清试看」，避免到点掉回 360P。
 - **已登录自动停用**：检测到 `DedeUserID` 即不介入 —— 登录用户本就有 1080P，不打扰。
-- **不依赖播放器内部命名**：只依赖 B 站一个稳定的后端参数（`try_look`）与服务端注入的播放信息，比「劫持播放器试用计时」那类做法稳得多。
 
 ## 适用页面 Scope
 
 - 普通视频：`https://www.bilibili.com/video/*`
-- 番剧：`https://www.bilibili.com/bangumi/play/*`（见下方「边界」）
+- 番剧：`https://www.bilibili.com/bangumi/play/*`（目前通常无法解锁，见下方「边界」）
 - 活动 / 拜年祭：`https://www.bilibili.com/festival/*`
 - 播放列表：`https://www.bilibili.com/list/*`
 
@@ -34,13 +34,16 @@ A Tampermonkey userscript that unlocks **up to 1080P on Bilibili while logged ou
 未登录画质被**两层**限制：
 
 1. **后端**：未登录默认只下发 480P。但 B 站官方的 **`try_look=1`「试看」参数**，会让同一个未登录、无 Cookie 的请求拿到**真实的 1080P DASH 流**。（`try_look` 只到 1080P；1080P+/60、4K、HDR、杜比仍需登录 + 大会员，是真·后端墙。）
-2. **前端**：未登录播放器**不会主动请求 / 切到**高于 480P 的画质，`requestQuality(80)` 直接空转；而且旧的「试用最高画质」入口已被移除 —— 所以早期那批「试用劫持」脚本集体失效。
+2. **前端**：未登录播放器**固定从 360P 起播**（无视播放信息里的 `quality`），`requestQuality(80)` 会被直接拒绝；它自带的「试看30秒」和自动「高清试看」都会在 30 秒后退回 360P。
 
-脚本的做法是绕过这两层：第一份播放信息是服务端渲染进页面的 `window.__playinfo__`。脚本在 `@run-at document-start` 时机给它装一个 setter；当 B 站写入那份（被限到 480P 的）对象时，脚本用一次**同步** `try_look=1` 请求换回 1080P 的流，**在播放器读取之前**替换进去，并把起始清晰度设为目标值。于是播放器是从 1080P **初始化**的 —— 绕过了「未登录不能向上切」的前端门槛。
+所以脚本要做两件事：
 
-站内同标签页换集 / 播放列表跳转（没有新的 SSR 播放信息）由 `fetch` / `XHR` 钩子做响应替换兜底。脚本自己的请求走**未签名**的 `/x/player/playurl`，因此完全不碰 WBI 签名。
+- **让播放器拿到 1080P 流**：播放器请求 playurl 时，由 `fetch` / `XHR` 钩子换成 `try_look=1` 的结果；若页面里带有服务端渲染的 `window.__playinfo__`，则在 `@run-at document-start` 装好的 setter 里用一次**同步**请求提前替换。
+- **选中并保持它**：流一初始化完成就直接让 DASH 内核切到目标画质（早于首个分片加载，所以开头就是 1080P）；之后若换集或内核重建把画质重置，会自动切回。连续失败会逐步拉长间隔并停止重试，不会和播放器死磕。
 
-The logged-out cap is enforced at two layers — the backend defaults to 480P, and the player won't request or switch *up* past 480P (the old trial UI is gone, which is why trial-hijack scripts broke). Bilibili's own `try_look=1` preview parameter makes the *same* anonymous request return real 1080P streams. At `document-start` the script hooks the SSR `window.__playinfo__`: when Bilibili assigns the 480P-capped object, it does one **synchronous** `try_look=1` request, swaps the 1080P streams in *before the player reads it*, and sets the starting quality — so the player *initialises* at 1080P, sidestepping the switch-up gate. In-place SPA navigation is covered by a `fetch`/`XHR` response-replacement fallback. Our own requests hit the unsigned `/x/player/playurl`, so WBI signing is never involved.
+脚本自己的请求走**未签名**的 `/x/player/playurl`，因此完全不碰 WBI 签名。
+
+The logged-out cap is enforced at two layers. The backend defaults to 480P, but Bilibili's own `try_look=1` preview parameter makes the *same* anonymous request return real 1080P streams. The player, meanwhile, always *starts* logged-out videos at 360P regardless of `playinfo.quality`, denies `requestQuality(80)`, and ends its own previews after 30 seconds. So the script (1) feeds the player the `try_look` streams, through a `fetch`/`XHR` hook or, when present, the SSR `window.__playinfo__`; and (2) selects 1080P on the DASH kernel as soon as the stream is initialised, then restores it if a new kernel resets it. Retries back off and stop. Our own requests hit the unsigned `/x/player/playurl`, so WBI signing is never involved.
 
 ## 自定义 Customize
 
@@ -58,8 +61,9 @@ const CONFIG = {
 ## 边界 Limits
 
 - **天花板是 1080P（qn 80）**。1080P+ / 1080P60 / 4K / HDR / 杜比仍需登录 + 大会员，任何前端手段都拿不到真实地址 —— 脚本不画饼。
-- **720P/1080P 靠刷新切换**：未登录播放器把「中途向上切」硬限制在 480P（qn 32），720P/1080P 拦在客户端、连 `player.reload()` 都会被重新钳住 —— 门槛封在闭包里够不到。唯一可靠的杠杆是 document-start 的初始化。所以脚本对 720P/1080P 改用「刷新页面 + `?t=` 原位续播」来切（≈1–2 秒，画面会闪一下）；480P/360P 则即时切换。
-- **番剧**走另一套 pgc 接口，部分番剧为大会员 / 区域限定，`try_look` 取不到流时脚本会**安静地不介入**、保持原状。
+- **番剧目前通常无法解锁**：番剧走另一套 pgc 接口。2026-12 从海外 IP 抽测的 6 部番剧，带 `try_look` 也只返回 360P/480P —— 是后端没有下发，此时脚本只会锁到可用的最高档（480P）。
+- **登录弹窗不在处理范围**：B 站会在未登录播放约 1 分钟时暂停并弹出登录框（不装脚本也一样），关掉后可继续播放，画质不变。
+- **依赖播放器内核接口**：画质切换用到 `player.__core()`，B 站改版后可能需要跟进。
 
 ## 说明 Notes
 
